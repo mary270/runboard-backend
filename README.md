@@ -129,6 +129,16 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `filter()` vs `get()`, `DoesNotExist`, `MultipleObjectsReturned` | `FilterVersusGetTests` in `tracker/tests.py`, `get_owner()` in `train_runs.py` |
 | Admin: `ModelAdmin`, `list_display`, `list_filter`, `search_fields`, `filter_horizontal` | `tracker/admin.py` |
 | Custom management command | `tracker/management/commands/train_runs.py` |
+| Forms: a plain `forms.Form` (`RunFilterForm`) and `ModelForm`s (`RunForm`, `ProjectForm`) | `tracker/forms.py` |
+| Validation in layers: field checks, `clean_<field>()`, then the model's validators and unique constraints | `tracker/forms.py`, `RunFormTests` in `tracker/tests.py` |
+| Initial values: the `initial` attribute, `get_initial()`, an `instance`, and `has_changed()` | `RunCreateView`, `RunUpdateView` in `tracker/views.py` |
+| Limiting a field's choices per user | `RunForm.__init__` in `tracker/forms.py` |
+| Widgets, labels, and help text in `Meta`, and a mixin that adds classes to every input | `tracker/forms.py` |
+| `{% csrf_token %}` and Django's CSRF protection | `tracker/templates/tracker/run_form.html`, `RunCreateViewTests` |
+| Rendering a form field by field, with errors | `tracker/templates/tracker/_form_field.html` |
+| The messages framework (`messages.success`, `SuccessMessageMixin`) | `tracker/views.py`, `templates/base.html` |
+| `CreateView`, `UpdateView`, `DeleteView`, and the redirect to `get_absolute_url()` | `tracker/views.py` |
+| `LoginRequiredMixin` and `LOGIN_URL` | `tracker/views.py`, `config/settings.py` |
 
 ### Pages so far
 
@@ -141,8 +151,12 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/datasets/<slug>/` | `DatasetDetailView` (`DetailView`) | One dataset and its runs |
 | `/projects/` | `ProjectListView` (`ListView`) | All projects |
 | `/projects/<id>/` | `ProjectDetailView` (`DetailView`) | A project, its best run, and its runs |
-| `/runs/` | `RunListView` (`ListView`) | All runs, 10 per page, filterable with `?dataset=` and `?optimizer=` |
+| `/runs/` | `RunListView` (`ListView`) | All runs, 10 per page, filterable with `?dataset=` and `?optimizer=` (checked by a plain form) |
 | `/runs/<id>/` | `RunDetailView` (`DetailView`) | One run with its settings, results, tags, and notes |
+| `/projects/new/` | `ProjectCreateView` (`CreateView`) | New project. Needs login |
+| `/runs/new/` | `RunCreateView` (`CreateView`) | Add a run, with starting values. Needs login |
+| `/runs/<id>/edit/` | `RunUpdateView` (`UpdateView`) | Edit your own run. Needs login |
+| `/runs/<id>/delete/` | `RunDeleteView` (`DeleteView`) | Confirm, then delete your own run. Needs login |
 | `/health/` | `HealthView` (`View`) | `{"status": "ok"}` as JSON |
 | `/admin/` | Django admin | Admin site |
 
@@ -176,13 +190,45 @@ Things worth knowing:
 
 - **`as_view()`**: a class is not a function, so `urls.py` calls `SomeView.as_view()` to get one Django can call.
 - **Naming conventions**: a `ListView` on `Run` looks for `tracker/run_list.html` and a `DetailView` for `tracker/run_detail.html`, so most of my views don't set `template_name`. The context has `object_list` and `run_list` (or `object` and `run`), and `context_object_name` renames them.
-- **`get_queryset()`** decides which rows a list shows. `RunListView` overrides it to filter by `?dataset=` and `?optimizer=`, and ignores an optimizer that isn't real instead of failing.
+- **`get_queryset()`** decides which rows a list shows. `RunListView` overrides it to filter by `?dataset=` and `?optimizer=`. The values are checked by a form (`RunFilterForm`), and only valid ones are applied.
 - **`get_context_data()`** adds extra values for the template. `DatasetDetailView` adds the dataset's runs, and `RunListView` adds the filter options.
 - **Pagination**: `paginate_by = 10` gives the template `page_obj` and `is_paginated`. It needs a fixed order, which `Run.Meta.ordering` provides. A page that doesn't exist is a 404. The page links keep the current filters, by building a `query_string` without the old page number.
 - **Mixins**: `NavSectionMixin` adds `nav_section` to the context so the navigation knows which link to highlight. It is listed before the generic view (`class DatasetListView(NavSectionMixin, ListView)`), because Python looks for a method in the parents from left to right (the MRO). Its `get_context_data()` calls `super()`, which carries on to the `ListView`'s.
 - **HTTP methods**: Django calls the class method that matches the request, so a view without `post()` answers a POST with 405. `HealthView` sets `http_method_names` to only allow GET and HEAD. In a real browser a POST is stopped earlier by Django's CSRF protection (403). The test client skips that check, so the tests see the 405.
 
-Create, update, and delete views are not here yet. They need forms, and the site has no login until the authentication PR, so adding them now would let anyone edit and delete data. All the views in this PR only read.
+The views that change data (create, update, delete) are described in the next section, because they are built around forms.
+
+### Forms
+
+A form draws the HTML inputs, checks what comes back, and turns it into Python values. Every form here follows the same steps: a GET shows the form, and a POST checks it. If it is not valid, the page is shown again with the errors and everything the user typed. If it is valid, the data is saved and the user is redirected to another page, so refreshing the page doesn't send the form twice.
+
+| Form | Kind | Used for |
+|---|---|---|
+| `RunFilterForm` | plain `forms.Form` | The dataset and optimizer filters on the runs page. It is not tied to a model and saves nothing |
+| `RunForm` | `ModelForm` | Adding and editing a run |
+| `ProjectForm` | `ModelForm` | Adding a project |
+
+A `ModelForm` builds its fields from the model, and `form.save()` writes the row. A plain `Form` has no model, so I read `cleaned_data` myself.
+
+**Validation happens in layers.** `is_valid()` runs the field's own checks first (required, type, min and max). Then it runs my `clean_<field>()` methods: a run name can't contain spaces, and a learning rate has to be above 0 and at most 1. The model only requires 0 or more, so this rule is stricter than the model's. For a `ModelForm`, the model's validators run too (accuracy from 0 to 100), and so do its unique constraints. That is why a duplicate run name in the same project gives an error message next to the form instead of a database error.
+
+There is one catch. A project's name is unique per owner, but the owner is not a field on the project form, so Django skips that constraint while validating. `ProjectForm.clean_name()` checks it by hand so the message is friendly, and the database constraint is still there as a backstop.
+
+**Default and initial values.** These are three different things:
+
+- `initial` is what the form shows before the user types. The add-run form starts with Adam, a learning rate of 0.001, a batch size of 32, and 30 epochs. `RunCreateView` sets them with the `initial` attribute, and `get_initial()` adds to them: `/runs/new/?project=3` selects project 3, but only if it belongs to the logged-in user.
+- A model `default` is what the database uses when no value is given. I don't use any here.
+- An `instance` is an existing row that the form edits. The edit page starts with the run's own values.
+
+If they overlap, the `initial` passed to the form wins over the instance's values, and both win over a field's own `initial`. I checked this, because I first assumed the instance would win. It is why the edit view doesn't set any `initial`: it would hide the run's real values. On the edit page, `form.has_changed()` tells me whether anything was actually changed, so saving an untouched form says "No changes to save." instead of writing to the database.
+
+**Only your own data.** A user's form only offers their own projects (the field's `queryset` is set in `RunForm.__init__`), and someone else's run gives a 404 on the edit and delete pages, because those views only look in the current user's runs.
+
+**Widgets and templates.** A widget is the HTML input a field uses. `Meta.widgets` gives the number inputs their `step` and `min`, the notes field a textarea, and the tags a group of checkboxes. `TailwindFormMixin` adds the same classes to every input so I don't repeat them. `_form_field.html` draws one field with its label, help text, and errors. Every form that sends a POST has `{% csrf_token %}`. Without it Django answers 403, which one of the tests checks.
+
+**Messages.** After a save I leave a message with `messages.success()` (or `SuccessMessageMixin`), and `base.html` shows it on the next page.
+
+**Login, for now.** The create, update, and delete views use `LoginRequiredMixin`, so a visitor who isn't logged in is sent to `LOGIN_URL`. For now that is Django's own admin login (`/admin/login/`), so log in there with your admin account before adding runs. The authentication PR replaces it with the project's own login and logout pages. Reading the pages does not need a login yet.
 
 ## The database
 

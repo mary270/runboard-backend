@@ -1,17 +1,20 @@
 import re
 from io import StringIO
 
+from django import forms
 from django.contrib.auth import get_user_model
+from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.staticfiles import finders
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
-from django.test import SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase
 from django.urls import resolve, reverse
 
 from . import views
+from .forms import ProjectForm, RunFilterForm, RunForm
 from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
 
 User = get_user_model()
@@ -696,13 +699,16 @@ class RunListViewTests(TestCase):
 
         self.assertEqual([run.name for run in response.context['runs']], ['cancer-run'])
 
-    def test_an_invalid_optimizer_is_ignored(self):
+    def test_an_invalid_optimizer_shows_an_error_and_is_not_applied(self):
         response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'rmsprop'})
 
         self.assertEqual(response.context['page_obj'].paginator.count, 12)
+        self.assertContains(response, 'Select a valid choice')
 
     def test_filters_with_no_match_show_a_message(self):
-        response = self.client.get(reverse('tracker:run_list'), {'dataset': 'imagenet'})
+        make_dataset(slug='breast-cancer', name='Breast cancer diagnosis')  # no runs on it
+
+        response = self.client.get(reverse('tracker:run_list'), {'dataset': 'breast-cancer'})
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'No runs match these filters.')
@@ -710,7 +716,8 @@ class RunListViewTests(TestCase):
     def test_the_chosen_filters_stay_selected_in_the_form(self):
         response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'adam'})
 
-        self.assertEqual(response.context['selected_optimizer'], 'adam')
+        self.assertIsInstance(response.context['filter_form'], RunFilterForm)
+        self.assertEqual(response.context['filter_form']['optimizer'].value(), 'adam')
         self.assertContains(response, '<option value="adam" selected>Adam</option>', html=True)
         self.assertContains(response, 'Clear filters')
 
@@ -749,3 +756,583 @@ class RunDetailViewTests(TestCase):
 
     def test_detail_returns_404_for_an_unknown_run(self):
         self.assertEqual(self.client.get('/runs/999/').status_code, 404)
+
+
+class RunFilterFormTests(TestCase):
+    """A plain Form: not tied to a model, and it never saves anything."""
+
+    def test_empty_data_is_valid_and_means_no_filters(self):
+        form = RunFilterForm({})
+
+        self.assertTrue(form.is_valid())
+        self.assertFalse(form.has_changed())
+        self.assertIsNone(form.cleaned_data['dataset'])
+        self.assertEqual(form.cleaned_data['optimizer'], '')
+
+    def test_a_dataset_slug_becomes_the_dataset_object(self):
+        dataset = make_dataset()
+
+        form = RunFilterForm({'dataset': 'digits'})
+
+        self.assertTrue(form.is_valid())
+        self.assertEqual(form.cleaned_data['dataset'], dataset)
+        self.assertTrue(form.has_changed())
+
+    def test_unknown_values_are_errors(self):
+        form = RunFilterForm({'dataset': 'imagenet', 'optimizer': 'rmsprop'})
+
+        self.assertFalse(form.is_valid())
+        self.assertEqual(set(form.errors), {'dataset', 'optimizer'})
+
+    def test_the_optimizer_choices_start_with_an_all_option(self):
+        choices = RunFilterForm().fields['optimizer'].choices
+
+        self.assertEqual(choices[0], ('', 'All optimizers'))
+        self.assertIn(('adam', 'Adam'), choices)
+
+
+class ProjectFormTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.dataset = make_dataset()
+
+    def test_a_valid_form_saves_once_the_owner_is_set(self):
+        form = ProjectForm({'name': '  New project  ', 'dataset': self.dataset.pk}, user=self.user)
+
+        self.assertTrue(form.is_valid())
+        project = form.save(commit=False)  # not saved yet: the owner is missing
+        project.owner = self.user
+        project.save()
+
+        self.assertEqual(project.name, 'New project')
+        self.assertEqual(Project.objects.get(), project)
+
+    def test_a_duplicate_name_for_the_same_owner_is_a_friendly_error(self):
+        make_project(owner=self.user, dataset=self.dataset, name='Digits baseline')
+
+        form = ProjectForm({'name': 'Digits baseline', 'dataset': self.dataset.pk}, user=self.user)
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('already have a project', form.errors['name'][0])
+
+    def test_the_same_name_for_another_owner_is_allowed(self):
+        other = User.objects.create_user(username='other', password='a-strong-passphrase')
+        make_project(owner=other, dataset=self.dataset, name='Digits baseline')
+
+        form = ProjectForm({'name': 'Digits baseline', 'dataset': self.dataset.pk}, user=self.user)
+
+        self.assertTrue(form.is_valid())
+
+    def test_editing_a_project_does_not_clash_with_itself(self):
+        project = make_project(owner=self.user, dataset=self.dataset, name='Digits baseline')
+
+        form = ProjectForm(
+            {'name': 'Digits baseline', 'dataset': self.dataset.pk},
+            instance=project,
+            user=self.user,
+        )
+
+        self.assertTrue(form.is_valid())
+
+
+class RunFormTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.project = make_project(owner=self.user)
+        self.ml_model = MLModel.objects.create(name='MLP 32', hidden_layers='32')
+        self.tag = Tag.objects.create(name='Adam')
+
+    def data(self, **overrides):
+        values = {
+            'project': self.project.pk,
+            'ml_model': self.ml_model.pk,
+            'name': 'mlp-32-adam',
+            'optimizer': 'adam',
+            'learning_rate': '0.001',
+            'batch_size': '32',
+            'epochs': '30',
+            'accuracy': '96.5',
+            'loss': '',
+            'notes': '',
+            'tags': [self.tag.pk],
+        }
+        values.update(overrides)
+        return values
+
+    def form(self, **overrides):
+        return RunForm(self.data(**overrides), user=self.user)
+
+    def test_a_valid_form_saves_the_run_with_its_tags(self):
+        form = self.form()
+
+        self.assertTrue(form.is_valid(), form.errors)
+        run = form.save()
+
+        self.assertEqual(run.accuracy, 96.5)
+        self.assertIsNone(run.loss)  # an empty optional number is stored as NULL
+        self.assertEqual(list(run.tags.all()), [self.tag])
+
+    def test_the_required_fields_are_reported(self):
+        form = RunForm({}, user=self.user)
+
+        self.assertFalse(form.is_valid())
+        self.assertEqual(
+            set(form.errors),
+            {
+                'project',
+                'ml_model',
+                'name',
+                'optimizer',
+                'learning_rate',
+                'batch_size',
+                'epochs',
+                'accuracy',
+            },
+        )
+
+    def test_a_name_with_spaces_is_rejected(self):
+        form = self.form(name='mlp 32 adam')
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('Use dashes instead of spaces', form.errors['name'][0])
+
+    def test_the_name_is_stripped(self):
+        form = self.form(name='  mlp-32-adam  ')
+
+        self.assertTrue(form.is_valid())
+        self.assertEqual(form.cleaned_data['name'], 'mlp-32-adam')
+
+    def test_the_learning_rate_must_be_above_zero_and_at_most_one(self):
+        for value, valid in [
+            ('0', False),
+            ('-0.1', False),
+            ('2', False),
+            ('1', True),
+            ('0.001', True),
+        ]:
+            with self.subTest(learning_rate=value):
+                self.assertEqual(self.form(learning_rate=value).is_valid(), valid)
+
+    def test_the_models_validators_run_through_the_form(self):
+        form = self.form(accuracy='150', batch_size='0')
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('less than or equal to 100', form.errors['accuracy'][0])
+        self.assertIn('greater than or equal to 1', form.errors['batch_size'][0])
+
+    def test_a_duplicate_name_in_the_same_project_is_a_friendly_error(self):
+        make_run(self.project, name='mlp-32-adam')
+
+        form = self.form()
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('already exists', ' '.join(form.errors['__all__']))
+
+    def test_the_same_name_in_another_project_is_fine(self):
+        make_run(self.project, name='mlp-32-adam')
+        other = make_project(owner=self.user, dataset=self.project.dataset, name='Other')
+
+        self.assertTrue(self.form(project=other.pk).is_valid())
+
+    def test_only_the_users_own_projects_are_offered(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        theirs = make_project(owner=stranger, dataset=self.project.dataset, name='Theirs')
+
+        offered = RunForm(user=self.user).fields['project'].queryset
+
+        self.assertEqual(list(offered), [self.project])
+        self.assertIn('Select a valid choice', self.form(project=theirs.pk).errors['project'][0])
+
+    def test_every_input_gets_the_shared_classes_except_the_checkboxes(self):
+        form = RunForm(user=self.user)
+
+        self.assertIn('rounded-lg', form.fields['name'].widget.attrs['class'])
+        self.assertIn('rounded-lg', form.fields['project'].widget.attrs['class'])
+        self.assertNotIn('class', form.fields['tags'].widget.attrs)
+
+    def test_widgets_and_labels_come_from_the_form_meta(self):
+        form = RunForm(user=self.user)
+
+        self.assertEqual(form.fields['accuracy'].widget.attrs['max'], 100)
+        self.assertEqual(form.fields['ml_model'].label, 'Model')
+        self.assertEqual(form.fields['notes'].widget.attrs['rows'], 3)
+
+    def test_an_instance_fills_the_starting_values(self):
+        run = make_run(self.project, name='existing', accuracy=91.0)
+
+        form = RunForm(instance=run, user=self.user)
+
+        self.assertEqual(form.initial['name'], 'existing')
+        self.assertEqual(form.initial['accuracy'], 91.0)
+
+
+class WriteViewAccessTests(TestCase):
+    def test_anonymous_visitors_are_sent_to_the_login_page(self):
+        run = make_run(make_project())
+        addresses = [
+            reverse('tracker:project_create'),
+            reverse('tracker:run_create'),
+            reverse('tracker:run_update', args=[run.pk]),
+            reverse('tracker:run_delete', args=[run.pk]),
+        ]
+        for address in addresses:
+            for method in (self.client.get, self.client.post):
+                with self.subTest(address=address, method=method.__name__):
+                    response = method(address)
+
+                    self.assertRedirects(
+                        response,
+                        f'{reverse("admin:login")}?next={address}',
+                        fetch_redirect_response=False,
+                    )
+        self.assertEqual(Run.objects.count(), 1)
+
+    def test_the_login_check_comes_before_the_form_view_in_the_mro(self):
+        order = views.RunCreateView.__mro__
+
+        self.assertLess(order.index(LoginRequiredMixin), order.index(views.CreateView))
+
+
+class RunCreateViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.user)
+        self.project = make_project(owner=self.user)
+        self.ml_model = MLModel.objects.create(name='MLP 32', hidden_layers='32')
+        self.url = reverse('tracker:run_create')
+
+    def valid_data(self, **overrides):
+        values = {
+            'project': self.project.pk,
+            'ml_model': self.ml_model.pk,
+            'name': 'mlp-32-adam',
+            'optimizer': 'adam',
+            'learning_rate': '0.001',
+            'batch_size': '32',
+            'epochs': '30',
+            'accuracy': '96.5',
+        }
+        values.update(overrides)
+        return values
+
+    def test_the_form_starts_with_default_values(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/run_form.html')
+        self.assertEqual(
+            response.context['form'].initial,
+            {'optimizer': 'adam', 'learning_rate': 0.001, 'batch_size': 32, 'epochs': 30},
+        )
+        self.assertContains(response, 'value="0.001"')
+        self.assertContains(response, 'csrfmiddlewaretoken')
+
+    def test_the_project_can_be_chosen_from_the_address(self):
+        response = self.client.get(self.url, {'project': self.project.pk})
+
+        self.assertEqual(response.context['form'].initial['project'], self.project.pk)
+
+    def test_someone_elses_project_or_a_bad_value_in_the_address_is_ignored(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        theirs = make_project(owner=stranger, dataset=self.project.dataset, name='Theirs')
+
+        for value in [str(theirs.pk), 'abc', '9999', '']:
+            with self.subTest(project=value):
+                response = self.client.get(self.url, {'project': value})
+
+                self.assertNotIn('project', response.context['form'].initial)
+
+    def test_the_default_dictionary_is_not_changed_by_a_request(self):
+        self.client.get(self.url, {'project': self.project.pk})
+
+        self.assertNotIn('project', views.DEFAULT_RUN_VALUES)
+
+    def test_a_valid_post_creates_the_run_and_redirects_to_it(self):
+        response = self.client.post(self.url, self.valid_data())
+
+        run = Run.objects.get(name='mlp-32-adam')
+        self.assertRedirects(response, run.get_absolute_url())
+        self.assertEqual(run.project, self.project)
+
+    def test_a_success_message_is_shown_on_the_next_page(self):
+        response = self.client.post(self.url, self.valid_data(), follow=True)
+
+        self.assertEqual(
+            [str(message) for message in response.context['messages']],
+            ['Run "mlp-32-adam" saved.'],
+        )
+
+    def test_an_invalid_post_shows_the_errors_keeps_the_input_and_saves_nothing(self):
+        response = self.client.post(self.url, self.valid_data(name='has spaces', accuracy='150'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Use dashes instead of spaces')
+        self.assertContains(response, 'less than or equal to 100')
+        self.assertContains(response, 'value="has spaces"')
+        self.assertEqual(Run.objects.count(), 0)
+
+    def test_the_form_only_offers_the_users_own_projects(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        make_project(owner=stranger, dataset=self.project.dataset, name='Theirs')
+
+        response = self.client.get(self.url)
+
+        offered = response.context['form'].fields['project'].queryset
+        self.assertEqual(list(offered), [self.project])
+
+    def test_posting_someone_elses_project_is_rejected(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        theirs = make_project(owner=stranger, dataset=self.project.dataset, name='Theirs')
+
+        response = self.client.post(self.url, self.valid_data(project=theirs.pk))
+
+        self.assertContains(response, 'Select a valid choice')
+        self.assertEqual(Run.objects.count(), 0)
+
+    def test_a_user_without_projects_is_asked_to_create_one(self):
+        self.client.force_login(User.objects.create_user(username='new', password='x-passphrase-1'))
+
+        response = self.client.get(self.url)
+
+        self.assertContains(response, 'You need a project before you can add a run.')
+
+    def test_a_post_without_the_csrf_token_is_rejected(self):
+        strict = Client(enforce_csrf_checks=True)
+        strict.force_login(self.user)
+
+        response = strict.post(self.url, self.valid_data())
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Run.objects.count(), 0)
+
+
+class RunUpdateViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.user)
+        self.project = make_project(owner=self.user)
+        self.run = make_run(self.project, name='mlp-32-adam', accuracy=95.0, batch_size=32)
+        self.url = reverse('tracker:run_update', args=[self.run.pk])
+
+    def same_data(self, **overrides):
+        values = {
+            'project': self.project.pk,
+            'ml_model': self.run.ml_model.pk,
+            'name': 'mlp-32-adam',
+            'optimizer': 'adam',
+            'learning_rate': '0.01',
+            'batch_size': '32',
+            'epochs': '30',
+            'accuracy': '95.0',
+            'loss': '0.05',
+            'notes': '',
+        }
+        values.update(overrides)
+        return values
+
+    def test_the_form_starts_with_the_runs_own_values(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/run_form.html')
+        self.assertEqual(response.context['form'].initial['name'], 'mlp-32-adam')
+        self.assertContains(response, 'value="mlp-32-adam"')
+        self.assertContains(response, 'Save changes')
+
+    def test_saving_changes_updates_the_run(self):
+        response = self.client.post(self.url, self.same_data(accuracy='97.5'), follow=True)
+
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.accuracy, 97.5)
+        self.assertRedirects(response, self.run.get_absolute_url())
+        self.assertEqual(
+            [str(message) for message in response.context['messages']],
+            ['Run "mlp-32-adam" updated.'],
+        )
+
+    def test_saving_without_changes_says_so(self):
+        response = self.client.post(self.url, self.same_data(), follow=True)
+
+        self.assertRedirects(response, self.run.get_absolute_url())
+        self.assertEqual(
+            [str(message) for message in response.context['messages']], ['No changes to save.']
+        )
+
+    def test_a_name_that_already_exists_in_the_project_is_an_error(self):
+        make_run(self.project, name='taken')
+
+        response = self.client.post(self.url, self.same_data(name='taken'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'already exists')
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.name, 'mlp-32-adam')
+
+    def test_someone_elses_run_is_a_404(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        theirs = make_run(make_project(owner=stranger, dataset=self.project.dataset, name='Theirs'))
+        url = reverse('tracker:run_update', args=[theirs.pk])
+
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.post(url, self.same_data(accuracy='1')).status_code, 404)
+        theirs.refresh_from_db()
+        self.assertEqual(theirs.accuracy, 95.0)
+
+
+class RunDeleteViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.user)
+        self.project = make_project(owner=self.user)
+        self.run = make_run(self.project, name='to-delete')
+        self.run.tags.add(Tag.objects.create(name='Adam'))
+        self.url = reverse('tracker:run_delete', args=[self.run.pk])
+
+    def test_a_get_asks_for_confirmation_and_deletes_nothing(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/run_confirm_delete.html')
+        self.assertContains(response, 'to-delete')
+        self.assertTrue(Run.objects.filter(pk=self.run.pk).exists())
+
+    def test_a_post_deletes_the_run_and_shows_a_message(self):
+        response = self.client.post(self.url, follow=True)
+
+        self.assertRedirects(response, reverse('tracker:run_list'))
+        self.assertFalse(Run.objects.filter(pk=self.run.pk).exists())
+        self.assertEqual(Run.tags.through.objects.count(), 0)
+        self.assertEqual(
+            [str(message) for message in response.context['messages']],
+            ['Run "to-delete" deleted.'],
+        )
+
+    def test_someone_elses_run_is_a_404_and_stays(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        theirs = make_run(make_project(owner=stranger, dataset=self.project.dataset, name='Theirs'))
+        url = reverse('tracker:run_delete', args=[theirs.pk])
+
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.post(url).status_code, 404)
+        self.assertTrue(Run.objects.filter(pk=theirs.pk).exists())
+
+
+class ProjectCreateViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.user)
+        self.dataset = make_dataset()
+        self.url = reverse('tracker:project_create')
+
+    def test_the_form_page_is_shown(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/project_form.html')
+        self.assertContains(response, 'csrfmiddlewaretoken')
+
+    def test_a_valid_post_creates_a_project_owned_by_the_user(self):
+        response = self.client.post(
+            self.url, {'name': 'My project', 'dataset': self.dataset.pk}, follow=True
+        )
+
+        project = Project.objects.get()
+        self.assertEqual(project.owner, self.user)
+        self.assertRedirects(response, project.get_absolute_url())
+        self.assertEqual(
+            [str(message) for message in response.context['messages']],
+            ['Project "My project" created.'],
+        )
+
+    def test_a_duplicate_name_is_an_error_not_a_crash(self):
+        make_project(owner=self.user, dataset=self.dataset, name='My project')
+
+        response = self.client.post(self.url, {'name': 'My project', 'dataset': self.dataset.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'You already have a project with this name.')
+        self.assertEqual(Project.objects.count(), 1)
+
+    def test_the_same_name_as_another_users_project_is_allowed(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        make_project(owner=stranger, dataset=self.dataset, name='My project')
+
+        self.client.post(self.url, {'name': 'My project', 'dataset': self.dataset.pk})
+
+        self.assertEqual(Project.objects.filter(name='My project').count(), 2)
+
+
+class WriteLinksTests(TestCase):
+    """Add, edit, and delete links only appear for the people who can use them."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.project = make_project(owner=self.owner)
+        self.run = make_run(self.project)
+
+    def test_the_owner_sees_edit_delete_and_add_links(self):
+        self.client.force_login(self.owner)
+
+        run_page = self.client.get(self.run.get_absolute_url())
+        project_page = self.client.get(self.project.get_absolute_url())
+
+        self.assertContains(run_page, reverse('tracker:run_update', args=[self.run.pk]))
+        self.assertContains(run_page, reverse('tracker:run_delete', args=[self.run.pk]))
+        self.assertContains(
+            project_page, f'{reverse("tracker:run_create")}?project={self.project.pk}'
+        )
+
+    def test_anonymous_visitors_and_other_users_see_no_write_links(self):
+        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
+        for viewer in [None, stranger]:
+            if viewer:
+                self.client.force_login(viewer)
+            with self.subTest(viewer=viewer):
+                run_page = self.client.get(self.run.get_absolute_url())
+                project_page = self.client.get(self.project.get_absolute_url())
+
+                self.assertNotContains(run_page, '/edit/')
+                self.assertNotContains(run_page, '/delete/')
+                self.assertNotContains(project_page, 'Add a run')
+
+    def test_logged_in_users_see_the_add_buttons_on_the_list_pages(self):
+        anonymous_runs = self.client.get(reverse('tracker:run_list'))
+        self.client.force_login(self.owner)
+        runs = self.client.get(reverse('tracker:run_list'))
+        projects = self.client.get(reverse('tracker:project_list'))
+
+        self.assertNotContains(anonymous_runs, reverse('tracker:run_create'))
+        self.assertContains(runs, reverse('tracker:run_create'))
+        self.assertContains(projects, reverse('tracker:project_create'))
+
+
+class InitialValuePrecedenceTests(TestCase):
+    """When the same field has a value from more than one place, which one is shown?"""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.run = make_run(make_project(owner=self.user), name='from-instance')
+
+    def test_the_instance_fills_the_form_when_nothing_else_is_given(self):
+        form = RunForm(instance=self.run, user=self.user)
+
+        self.assertEqual(form['name'].value(), 'from-instance')
+
+    def test_initial_passed_to_the_form_wins_over_the_instance(self):
+        form = RunForm(instance=self.run, initial={'name': 'from-initial'}, user=self.user)
+
+        self.assertEqual(form['name'].value(), 'from-initial')
+
+    def test_the_forms_initial_wins_over_the_fields_own_initial(self):
+        class Demo(forms.Form):
+            colour = forms.CharField(initial='field-level')
+
+        self.assertEqual(Demo()['colour'].value(), 'field-level')
+        self.assertEqual(Demo(initial={'colour': 'form-level'})['colour'].value(), 'form-level')
+
+    def test_the_update_view_sets_no_initial_so_the_runs_own_values_show(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse('tracker:run_update', args=[self.run.pk]))
+
+        self.assertEqual(response.context['form'].initial['name'], 'from-instance')

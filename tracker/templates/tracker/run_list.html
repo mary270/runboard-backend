@@ -3,36 +3,38 @@
 {% block title %}Runs | {{ block.super }}{% endblock %}
 
 {% block content %}
-  <h1 class="text-xl font-semibold sm:text-2xl">Runs</h1>
-  <p class="mt-2 text-slate-600 dark:text-slate-400">
-    Every training run, best accuracy first.
-  </p>
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold sm:text-2xl">Runs</h1>
+      <p class="mt-2 text-slate-600 dark:text-slate-400">
+        Every training run, best accuracy first.
+      </p>
+    </div>
+    {% if user.is_authenticated %}
+      <a href="{% url 'tracker:run_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Add run</a>
+    {% endif %}
+  </div>
 
   {# A plain GET form: submitting it puts the choices in the address, e.g. ?dataset=digits. #}
   <form method="get" class="mt-4 flex flex-wrap items-end gap-3 text-sm">
-    <label class="flex flex-col gap-1">
-      <span class="text-xs text-slate-500 dark:text-slate-400">Dataset</span>
-      <select name="dataset" class="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
-        <option value="">All datasets</option>
-        {% for dataset in datasets %}
-          <option value="{{ dataset.slug }}" {% if dataset.slug == selected_dataset %}selected{% endif %}>{{ dataset.name }}</option>
-        {% endfor %}
-      </select>
-    </label>
-    <label class="flex flex-col gap-1">
-      <span class="text-xs text-slate-500 dark:text-slate-400">Optimizer</span>
-      <select name="optimizer" class="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
-        <option value="">All optimizers</option>
-        {% for value, label in optimizers %}
-          <option value="{{ value }}" {% if value == selected_optimizer %}selected{% endif %}>{{ label }}</option>
-        {% endfor %}
-      </select>
-    </label>
+    <div class="w-48">
+      <label for="{{ filter_form.dataset.id_for_label }}" class="mb-1 block text-xs text-slate-500 dark:text-slate-400">Dataset</label>
+      {{ filter_form.dataset }}
+    </div>
+    <div class="w-48">
+      <label for="{{ filter_form.optimizer.id_for_label }}" class="mb-1 block text-xs text-slate-500 dark:text-slate-400">Optimizer</label>
+      {{ filter_form.optimizer }}
+    </div>
     <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-700">Filter</button>
-    {% if selected_dataset or selected_optimizer %}
+    {% if filter_form.has_changed %}
       <a href="{% url 'tracker:run_list' %}" class="px-2 py-2 text-indigo-600 hover:underline dark:text-indigo-400">Clear filters</a>
     {% endif %}
   </form>
+  {% for field in filter_form %}
+    {% for error in field.errors %}
+      <p class="mt-2 text-sm text-red-600 dark:text-red-400" role="alert">{{ field.label }}: {{ error }}</p>
+    {% endfor %}
+  {% endfor %}
 
   <p class="mt-4 text-sm text-slate-600 dark:text-slate-400">
     {{ page_obj.paginator.count }} run{{ page_obj.paginator.count|pluralize }}

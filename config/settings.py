@@ -51,6 +51,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     # Project apps
     'accounts',
+    'tracker',
 ]
 
 MIDDLEWARE = [

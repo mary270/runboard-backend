@@ -76,6 +76,9 @@ The defaults work for local development with no extra setup. To override them, c
 config/        The Django project: settings, root URLs, WSGI and ASGI entry points
 accounts/      App for users. Holds the custom user model
 tracker/       App for the tracker itself: pages, and later projects and runs
+  templates/tracker/   The app's page templates and partials
+templates/     Project-wide templates: base layout, navigation, 404 page
+static/        Project-wide static files (favicon)
 manage.py      Command-line tool for every Django command
 ```
 
@@ -95,7 +98,13 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Tests with `TestCase` and the test client | `accounts/tests.py`, `tracker/tests.py` |
 | URL routing: `path()`, `include()`, `app_name` namespaces, named URLs | `config/urls.py`, `tracker/urls.py` |
 | URL parameters with path converters (`<slug:slug>`) | `tracker/urls.py`, `dataset_detail` in `tracker/views.py` |
-| Function-based views: `HttpResponse`, `JsonResponse`, `redirect`, `Http404`, `reverse` | `tracker/views.py` |
+| Function-based views: `render`, `JsonResponse`, `redirect`, `Http404` | `tracker/views.py` |
+| Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
+| Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
+| Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |
+| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS` | `templates/base.html`, `config/settings.py` |
+| Context processors (`request` in every template) | `templates/_nav.html` highlights the current page |
+| Custom 404 page | `templates/404.html` |
 
 ### Pages so far
 
@@ -112,6 +121,16 @@ _A full table mapping each topic to its files is added in the final docs PR._
 ### Why the custom user model is in the first PR
 
 Django recommends setting up a custom user model at the very start of a project, even if the built-in one is enough. Almost every other table ends up pointing at the user table, so swapping it after the first migration is very hard. My `User` extends `AbstractUser` and adds nothing yet, so it behaves exactly like Django's default. It is there so I can add fields later without a painful migration.
+
+### How the templates fit together
+
+`templates/base.html` holds the page frame: the `<head>`, header, navigation, and footer. It leaves named holes with `{% block title %}`, `{% block content %}`, and `{% block footer %}`. Each page starts with `{% extends 'base.html' %}` and only fills in those blocks, so the layout is written once. `{{ block.super }}` lets a page add to the base title instead of replacing it, which is how "Datasets | RunBoard" is built.
+
+Small pieces used in more than one place are partials, pulled in with `{% include %}`. Their file names start with an underscore.
+
+Django escapes every `{{ value }}` automatically, so text from a user or the URL can't inject HTML into the page.
+
+Tailwind CSS is loaded from a CDN script in `base.html`. That keeps the project free of a Node build step while I focus on Django. A production site would compile the CSS ahead of time.
 
 ## Linting and CI
 

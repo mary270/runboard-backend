@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'django.contrib.humanize',  # template filters such as intcomma (1797 -> 1,797)
     # Project apps
     'accounts',
     'tracker',
@@ -69,7 +70,9 @@ ROOT_URLCONF = 'config.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
+        # Project-wide templates (the base layout, 404 page) live in templates/.
+        'DIRS': [BASE_DIR / 'templates'],
+        # Each app's own templates live in <app>/templates/<app>/.
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -137,6 +140,9 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+
+# Project-wide static files (favicon, shared CSS or images) live in static/.
+STATICFILES_DIRS = [BASE_DIR / 'static']
 
 
 # Email

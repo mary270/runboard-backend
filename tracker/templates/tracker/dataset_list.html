@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+
+{% block title %}Datasets | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <h1 class="text-xl font-semibold sm:text-2xl">Datasets</h1>
+  <p class="mt-2 text-slate-600 dark:text-slate-400">
+    Real datasets the experiments are trained on. Both ship with scikit-learn.
+  </p>
+
+  <div class="mt-6 grid gap-4 sm:grid-cols-2">
+    {% for dataset in datasets %}
+      {% include 'tracker/_dataset_card.html' with dataset=dataset %}
+    {% empty %}
+      <p class="rounded-xl border border-dashed border-slate-300 px-6 py-12 text-center text-slate-500 sm:col-span-2 dark:border-slate-700">
+        No datasets yet.
+      </p>
+    {% endfor %}
+  </div>
+{% endblock %}

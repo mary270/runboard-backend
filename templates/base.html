@@ -1,0 +1,30 @@
+{% load static %}<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}RunBoard{% endblock %}</title>
+    <link rel="icon" type="image/svg+xml" href="{% static 'favicon.svg' %}">
+    {# Tailwind is loaded from a CDN to keep the project free of a Node build step. #}
+    {# A production site would compile the CSS ahead of time instead. #}
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  </head>
+  <body class="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <header class="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <div class="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-4">
+        <a href="{% url 'tracker:home' %}" class="flex items-center gap-2 text-lg font-semibold">
+          <span aria-hidden="true">📈</span> RunBoard
+        </a>
+        {% include '_nav.html' %}
+      </div>
+    </header>
+
+    <main class="mx-auto w-full max-w-5xl flex-1 px-4 py-6 sm:py-10">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="border-t border-slate-200 py-4 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+      {% block footer %}RunBoard backend, built with Django.{% endblock %}
+    </footer>
+  </body>
+</html>

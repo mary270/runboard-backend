@@ -1,0 +1,17 @@
+{% extends 'base.html' %}
+
+{% block title %}About | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <h1 class="text-xl font-semibold sm:text-2xl">About</h1>
+  <div class="mt-4 max-w-prose space-y-3 text-slate-600 dark:text-slate-400">
+    <p>
+      RunBoard is an experiment tracker. You log the settings and results of each training
+      run, then find your best run and see what changed between experiments.
+    </p>
+    <p>
+      This is the Django backend. It stores runs in a database with user accounts, so they
+      are not tied to one browser the way they are in the React version.
+    </p>
+  </div>
+{% endblock %}

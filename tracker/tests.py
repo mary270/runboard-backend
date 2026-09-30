@@ -1,7 +1,9 @@
+from django.contrib.staticfiles import finders
 from django.test import SimpleTestCase
 from django.urls import resolve, reverse
 
 from . import views
+from .datasets import get_dataset
 
 
 class UrlTests(SimpleTestCase):
@@ -28,13 +30,15 @@ class PageViewTests(SimpleTestCase):
         response = self.client.get(reverse('tracker:home'))
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'Track and compare your machine learning training runs.')
-        self.assertContains(response, reverse('tracker:dataset_list'))
+        self.assertTemplateUsed(response, 'tracker/home.html')
+        self.assertContains(response, 'Track and compare your machine learning training runs')
+        self.assertContains(response, '2 real datasets')
 
     def test_about_page(self):
         response = self.client.get(reverse('tracker:about'))
 
         self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/about.html')
         self.assertContains(response, 'experiment tracker')
 
     def test_legacy_home_redirects_to_home(self):
@@ -44,24 +48,83 @@ class PageViewTests(SimpleTestCase):
 
 
 class DatasetViewTests(SimpleTestCase):
-    def test_list_links_to_every_dataset(self):
+    def test_list_shows_a_card_for_every_dataset(self):
         response = self.client.get(reverse('tracker:dataset_list'))
 
         self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/dataset_list.html')
+        self.assertTemplateUsed(response, 'tracker/_dataset_card.html')
         self.assertContains(response, 'Breast cancer diagnosis')
         self.assertContains(response, reverse('tracker:dataset_detail', args=['digits']))
+
+    def test_list_formats_numbers_and_describes_the_task(self):
+        response = self.client.get(reverse('tracker:dataset_list'))
+
+        self.assertContains(response, '1,797 samples')
+        self.assertContains(response, 'binary')
+        self.assertContains(response, '10 classes')
 
     def test_detail_shows_the_dataset_from_the_url(self):
         response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
 
         self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/dataset_detail.html')
+        self.assertEqual(response.context['dataset'], get_dataset('digits'))
         self.assertContains(response, 'Handwritten digits')
-        self.assertContains(response, 'Samples: 1797')
+        self.assertContains(response, 'Multi-class')
 
-    def test_detail_returns_404_for_an_unknown_dataset(self):
+    def test_detail_returns_a_styled_404_for_an_unknown_dataset(self):
         response = self.client.get(reverse('tracker:dataset_detail', args=['imagenet']))
 
         self.assertEqual(response.status_code, 404)
+        self.assertTemplateUsed(response, '404.html')
+        self.assertContains(response, '/datasets/imagenet/', status_code=404)
+
+
+class BaseLayoutTests(SimpleTestCase):
+    """Every page extends base.html, so they all share the header, nav, and footer."""
+
+    def test_every_page_uses_the_shared_layout(self):
+        addresses = [
+            reverse('tracker:home'),
+            reverse('tracker:about'),
+            reverse('tracker:dataset_list'),
+            reverse('tracker:dataset_detail', args=['breast-cancer']),
+        ]
+        for address in addresses:
+            with self.subTest(address=address):
+                response = self.client.get(address)
+
+                self.assertTemplateUsed(response, 'base.html')
+                self.assertTemplateUsed(response, '_nav.html')
+                self.assertContains(response, 'RunBoard backend, built with Django.')
+
+    def test_child_templates_extend_the_page_title(self):
+        response = self.client.get(reverse('tracker:dataset_list'))
+
+        self.assertContains(response, '<title>Datasets | RunBoard</title>', html=True)
+
+    def test_nav_marks_the_current_page(self):
+        response = self.client.get(reverse('tracker:about'))
+
+        self.assertContains(response, 'aria-current="page"', count=1)
+
+    def test_nav_marks_datasets_on_a_dataset_detail_page(self):
+        response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
+        nav = response.content.decode().split('<nav', 1)[1].split('</nav>', 1)[0]
+        current_link = nav.split('aria-current="page"', 1)[1]
+
+        self.assertIn('Datasets</a>', current_link.split('<a', 1)[0])
+
+    def test_values_are_escaped_automatically(self):
+        response = self.client.get('/<script>alert(1)</script>/')
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotContains(response, '<script>alert(1)</script>', status_code=404)
+        self.assertContains(response, '&lt;script&gt;', status_code=404)
+
+    def test_favicon_is_found_in_the_static_folder(self):
+        self.assertIsNotNone(finders.find('favicon.svg'))
 
 
 class HealthViewTests(SimpleTestCase):

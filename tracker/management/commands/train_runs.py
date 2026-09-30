@@ -1,0 +1,200 @@
+"""Train small neural networks on real datasets and save every result as a Run.
+
+    python manage.py train_runs --username maryam
+
+Nothing here is made up. Each run is a real scikit-learn MLPClassifier trained on a
+real dataset, and the accuracy is measured on test data the network never saw while
+training. The random seed is fixed, so running the command again gives the same numbers.
+"""
+
+import itertools
+import warnings
+
+import numpy as np
+from django.contrib.auth import get_user_model
+from django.core.management.base import BaseCommand, CommandError
+from django.utils.text import slugify
+from sklearn.datasets import load_breast_cancer, load_digits
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.model_selection import train_test_split
+from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import StandardScaler
+
+from tracker.models import Dataset, MLModel, Optimizer, Project, Run, Tag
+
+RANDOM_STATE = 42
+TEST_SIZE = 0.25
+BATCH_SIZE = 32
+
+DATASET_SPECS = [
+    {
+        'slug': 'breast-cancer',
+        'name': 'Breast cancer diagnosis',
+        'source': 'Breast Cancer Wisconsin (Diagnostic) dataset',
+        'task': 'Classify a tumour as malignant or benign from 30 cell measurements.',
+        'project_name': 'Breast cancer baseline',
+        'loader': load_breast_cancer,
+    },
+    {
+        'slug': 'digits',
+        'name': 'Handwritten digits',
+        'source': 'Optical Recognition of Handwritten Digits dataset',
+        'task': 'Recognise which digit (0 to 9) is written in an 8x8 pixel image.',
+        'project_name': 'Digits baseline',
+        'loader': load_digits,
+    },
+]
+
+# (name, hidden layer sizes)
+NETWORKS = [('MLP 32', '32'), ('MLP 64', '64'), ('MLP 128-64', '128,64')]
+OPTIMIZERS = [Optimizer.SGD, Optimizer.ADAM]
+LEARNING_RATES = [0.001, 0.01]
+MAX_EPOCHS = 100
+
+# The quick set trains only a few runs, for a fast try-out and for the tests.
+QUICK_NETWORKS = NETWORKS[:1]
+QUICK_LEARNING_RATES = LEARNING_RATES[1:]
+QUICK_MAX_EPOCHS = 30
+
+
+def find_or_create(model, defaults=None, **lookup):
+    """Return (object, created).
+
+    Written out with filter() here. Django's get_or_create() does the same in one call.
+    """
+    existing = model.objects.filter(**lookup).first()
+    if existing is not None:
+        return existing, False
+    return model.objects.create(**lookup, **(defaults or {})), True
+
+
+class Command(BaseCommand):
+    help = 'Train neural networks on real datasets and save each result as a Run.'
+
+    def add_arguments(self, parser):
+        parser.add_argument('--username', required=True, help='User who will own the projects.')
+        parser.add_argument(
+            '--quick', action='store_true', help='Train only a few runs, for a fast try-out.'
+        )
+
+    def handle(self, *args, **options):
+        owner = self.get_owner(options['username'])
+        configurations = self.configurations(quick=options['quick'])
+        max_epochs = QUICK_MAX_EPOCHS if options['quick'] else MAX_EPOCHS
+
+        created_total = skipped_total = 0
+        for spec in DATASET_SPECS:
+            created, skipped = self.train_dataset(
+                spec, owner, configurations, max_epochs, quick=options['quick']
+            )
+            created_total += created
+            skipped_total += skipped
+
+        self.stdout.write(
+            self.style.SUCCESS(
+                f'Done. Saved {created_total} new runs, '
+                f'skipped {skipped_total} that already existed.'
+            )
+        )
+
+    def get_owner(self, username):
+        User = get_user_model()
+        try:
+            # get() returns exactly one object, and raises DoesNotExist if there is none.
+            return User.objects.get(username=username)
+        except User.DoesNotExist:
+            raise CommandError(
+                f'No user called "{username}". '
+                'Create one first with: python manage.py createsuperuser'
+            ) from None
+
+    def configurations(self, quick):
+        networks = QUICK_NETWORKS if quick else NETWORKS
+        learning_rates = QUICK_LEARNING_RATES if quick else LEARNING_RATES
+        return list(itertools.product(networks, OPTIMIZERS, learning_rates))
+
+    def train_dataset(self, spec, owner, configurations, max_epochs, quick):
+        data = spec['loader']()
+        features, labels = data.data, data.target
+
+        dataset, _ = find_or_create(
+            Dataset,
+            slug=spec['slug'],
+            defaults={
+                'name': spec['name'],
+                'source': spec['source'],
+                'task': spec['task'],
+                'samples': features.shape[0],
+                'features': features.shape[1],
+                'classes': len(np.unique(labels)),
+            },
+        )
+        project, _ = find_or_create(
+            Project, owner=owner, name=spec['project_name'], defaults={'dataset': dataset}
+        )
+
+        # Split once, so every run on this dataset is judged on the same test data.
+        # The scaler learns its statistics from the training data only.
+        x_train, x_test, y_train, y_test = train_test_split(
+            features, labels, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=labels
+        )
+        scaler = StandardScaler().fit(x_train)
+        x_train, x_test = scaler.transform(x_train), scaler.transform(x_test)
+
+        self.stdout.write(
+            self.style.MIGRATE_HEADING(f'{dataset.name} ({len(y_train)} train, {len(y_test)} test)')
+        )
+
+        created = skipped = 0
+        for (network_name, layers), optimizer, learning_rate in configurations:
+            # Quick runs use a lower epoch limit, so they get their own names and never
+            # stand in for a full run.
+            run_name = f'{slugify(network_name)}-{optimizer}-lr{learning_rate}'
+            if quick:
+                run_name += '-quick'
+            if Run.objects.filter(project=project, name=run_name).exists():
+                skipped += 1
+                continue
+
+            network, _ = find_or_create(
+                MLModel, name=network_name, defaults={'hidden_layers': layers}
+            )
+            classifier = MLPClassifier(
+                hidden_layer_sizes=network.layer_sizes,
+                solver=optimizer,
+                learning_rate_init=learning_rate,
+                batch_size=BATCH_SIZE,
+                max_iter=max_epochs,
+                random_state=RANDOM_STATE,
+            )
+            with warnings.catch_warnings():
+                # Stopping at the epoch limit is a normal result for a slow learning rate.
+                warnings.simplefilter('ignore', ConvergenceWarning)
+                classifier.fit(x_train, y_train)
+
+            run = Run.objects.create(
+                project=project,
+                ml_model=network,
+                name=run_name,
+                optimizer=optimizer,
+                learning_rate=learning_rate,
+                batch_size=BATCH_SIZE,
+                epochs=classifier.n_iter_,
+                accuracy=round(classifier.score(x_test, y_test) * 100, 2),
+                loss=round(classifier.loss_, 4),
+                notes=f'Trained with scikit-learn MLPClassifier, seed {RANDOM_STATE}.',
+            )
+            layer_count = len(network.layer_sizes)
+            tag_names = [
+                Optimizer(optimizer).label,
+                f'{layer_count} hidden layer{"s" if layer_count > 1 else ""}',
+            ]
+            run.tags.add(*(find_or_create(Tag, name=name)[0] for name in tag_names))
+
+            created += 1
+            self.stdout.write(
+                f'  {run.name}: {run.accuracy_percent} accuracy, '
+                f'loss {run.loss}, {run.epochs} epochs'
+            )
+
+        return created, skipped

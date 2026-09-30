@@ -1,18 +1,22 @@
 """Function-based views.
 
-A view takes a request and returns a response. Each view collects the data the page
-needs into a context dictionary and hands it to a template with render(); the HTML
-itself lives in the templates.
+A view takes a request and returns a response. Each view asks the database for the data
+the page needs, puts it in a context dictionary, and hands it to a template with
+render(); the HTML itself lives in the templates.
 """
 
-from django.http import Http404, JsonResponse
-from django.shortcuts import redirect, render
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
 
-from .datasets import DATASETS, get_dataset
+from .models import Dataset, Run
 
 
 def home(request):
-    return render(request, 'tracker/home.html', {'datasets': DATASETS})
+    return render(
+        request,
+        'tracker/home.html',
+        {'datasets': Dataset.objects.all(), 'run_count': Run.objects.count()},
+    )
 
 
 def about(request):
@@ -25,15 +29,20 @@ def legacy_home(request):
 
 
 def dataset_list(request):
-    return render(request, 'tracker/dataset_list.html', {'datasets': DATASETS})
+    return render(request, 'tracker/dataset_list.html', {'datasets': Dataset.objects.all()})
 
 
 def dataset_detail(request, slug):
-    """Show one dataset. `slug` comes from the URL, for example /datasets/digits/."""
-    dataset = get_dataset(slug)
-    if dataset is None:
-        raise Http404(f'No dataset called "{slug}".')
-    return render(request, 'tracker/dataset_detail.html', {'dataset': dataset})
+    """Show one dataset and the runs trained on it, best accuracy first.
+
+    `slug` comes from the URL, for example /datasets/digits/. get_object_or_404() calls
+    get(), and shows the 404 page instead of raising DoesNotExist.
+    """
+    dataset = get_object_or_404(Dataset, slug=slug)
+    # filter() returns a QuerySet: zero, one, or many runs. "project__dataset" follows the
+    # foreign key from Run to Project and then to its Dataset.
+    runs = Run.objects.filter(project__dataset=dataset).order_by('-accuracy', 'name')
+    return render(request, 'tracker/dataset_detail.html', {'dataset': dataset, 'runs': runs})
 
 
 def health(request):

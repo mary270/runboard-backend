@@ -9,11 +9,17 @@
 
   <h2 class="mt-8 font-semibold">Datasets</h2>
   <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
-    The experiments are trained on {{ datasets|length }} real dataset{{ datasets|length|pluralize }}.
+    {% if datasets %}
+      {{ run_count }} run{{ run_count|pluralize }} trained on {{ datasets|length }} real dataset{{ datasets|length|pluralize }}.
+    {% else %}
+      No datasets yet.
+    {% endif %}
   </p>
   <div class="mt-4 grid gap-4 sm:grid-cols-2">
     {% for dataset in datasets %}
       {% include 'tracker/_dataset_card.html' with dataset=dataset %}
+    {% empty %}
+      {% include 'tracker/_no_data.html' %}
     {% endfor %}
   </div>
 {% endblock %}

@@ -16,6 +16,7 @@ The React version of RunBoard keeps everything in the browser's localStorage. Th
 | Django 6.1 | Comes with most of what a backend needs built in: ORM, migrations, admin, authentication, forms, and templates |
 | SQLite | A single-file database that ships with Python, so there is nothing to install. Django's ORM means switching to PostgreSQL later only changes the settings |
 | python-dotenv | Loads settings such as the secret key from a local `.env` file, so secrets stay out of the code |
+| scikit-learn | Trains small neural networks on real datasets, so every run in the database is a real result |
 | Ruff | Linter and formatter, with Django-specific rules turned on |
 | GitHub Actions | Runs lint, Django's checks, and the tests on every pull request |
 
@@ -41,11 +42,16 @@ python manage.py migrate
 # Create an admin account for yourself
 python manage.py createsuperuser
 
+# Train real models and save the results (takes about half a minute)
+python manage.py train_runs --username <your username>
+
 # Start the server
 python manage.py runserver
 ```
 
 Then open http://localhost:8000. The admin site is at http://localhost:8000/admin/.
+
+Until you run `train_runs`, the database is empty and the pages say so.
 
 ### Settings
 
@@ -65,6 +71,8 @@ The defaults work for local development with no extra setup. To override them, c
 | `python manage.py makemigrations` | Writes migration files after a model changes |
 | `python manage.py migrate` | Applies migrations to the database |
 | `python manage.py createsuperuser` | Creates an admin account |
+| `python manage.py train_runs --username <name>` | Trains real networks and saves each result as a run. Add `--quick` for a fast try-out |
+| `python manage.py sqlmigrate tracker 0001` | Prints the SQL a migration will run |
 | `python manage.py test` | Runs the tests |
 | `python manage.py check` | Checks the project for configuration problems |
 | `ruff check .` | Runs the linter |
@@ -75,7 +83,9 @@ The defaults work for local development with no extra setup. To override them, c
 ```
 config/        The Django project: settings, root URLs, WSGI and ASGI entry points
 accounts/      App for users. Holds the custom user model
-tracker/       App for the tracker itself: pages, and later projects and runs
+tracker/       App for the tracker itself: models, pages, and the training command
+  models.py            Dataset, MLModel, Project, Tag, and Run tables
+  management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
 templates/     Project-wide templates: base layout, navigation, 404 page
 static/        Project-wide static files (favicon)
@@ -105,6 +115,14 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS` | `templates/base.html`, `config/settings.py` |
 | Context processors (`request` in every template) | `templates/_nav.html` highlights the current page |
 | Custom 404 page | `templates/404.html` |
+| Models: field types, `Meta`, `__str__`, `@property`, `get_absolute_url` | `tracker/models.py` |
+| Relationships: `ForeignKey`, `ManyToManyField`, `on_delete` (`CASCADE`, `PROTECT`), `related_name` | `tracker/models.py` |
+| Field options: `null` vs `blank`, `default`, `choices`, `unique`, validators, constraints | `tracker/models.py` |
+| Migrations: `makemigrations`, `migrate`, `sqlmigrate`, `showmigrations` | `tracker/migrations/0001_initial.py` |
+| ORM queries: `all`, `filter`, `exclude`, `order_by`, `first`, `count`, `exists`, lookups across relations | `tracker/views.py`, `tracker/tests.py` |
+| `filter()` vs `get()`, `DoesNotExist`, `MultipleObjectsReturned`, `get_object_or_404` | `tracker/views.py`, `FilterVersusGetTests` in `tracker/tests.py` |
+| Admin: `ModelAdmin`, `list_display`, `list_filter`, `search_fields`, `filter_horizontal` | `tracker/admin.py` |
+| Custom management command | `tracker/management/commands/train_runs.py` |
 
 ### Pages so far
 
@@ -113,8 +131,8 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/` | `home` | Welcome page |
 | `/home/` | `legacy_home` | Redirects to `/` |
 | `/about/` | `about` | What RunBoard is |
-| `/datasets/` | `dataset_list` | The real datasets the experiments use |
-| `/datasets/<slug>/` | `dataset_detail` | One dataset, or a 404 if the slug is unknown |
+| `/datasets/` | `dataset_list` | The datasets in the database |
+| `/datasets/<slug>/` | `dataset_detail` | One dataset and its runs, best accuracy first, or a 404 if the slug is unknown |
 | `/health/` | `health` | `{"status": "ok"}` as JSON |
 | `/admin/` | Django admin | Admin site |
 
@@ -131,6 +149,62 @@ Small pieces used in more than one place are partials, pulled in with `{% includ
 Django escapes every `{{ value }}` automatically, so text from a user or the URL can't inject HTML into the page.
 
 Tailwind CSS is loaded from a CDN script in `base.html`. That keeps the project free of a Node build step while I focus on Django. A production site would compile the CSS ahead of time.
+
+## The database
+
+```
+User --owns--> Project --has many--> Run <--uses-- MLModel
+                  |                   |
+                  |                   +--many-to-many-- Tag
+                  +--trained on--> Dataset
+```
+
+| Table | What it holds |
+|---|---|
+| `Dataset` | A real dataset: name, source, task, and its size (samples, features, classes) |
+| `MLModel` | A network shape, for example "MLP 128-64" (hidden layers of 128 and 64 units) |
+| `Project` | A group of runs on one dataset, owned by one user |
+| `Tag` | A label that can be put on many runs |
+| `Run` | One training run: optimizer, learning rate, batch size, epochs, accuracy, loss, notes |
+
+In Django, a "model" is a database table. It has nothing to do with machine learning models, which is why the class for network shapes is called `MLModel`.
+
+A few choices worth knowing about:
+
+- `on_delete=CASCADE` on `Run.project`: deleting a project deletes its runs. `on_delete=PROTECT` on `Run.ml_model` and `Project.dataset`: a model or dataset that is still in use cannot be deleted.
+- `Run.loss` has `null=True, blank=True` because a run might not record a loss (the database stores NULL and forms may leave it empty). `Run.notes` only has `blank=True`, because Django stores an empty string for empty text rather than NULL.
+- Run names are unique inside a project, but two projects can use the same run name (`UniqueConstraint`).
+- `Project.best_run` and `Run.accuracy_percent` are `@property` methods: values worked out from the data that are not stored in a column.
+
+### `filter()` vs `get()`
+
+Django has no `find()`. The closest thing is `filter()`, and it behaves very differently from `get()`:
+
+| | `filter()` | `get()` |
+|---|---|---|
+| Returns | A QuerySet of zero or more rows | Exactly one object |
+| No match | An empty QuerySet | Raises `DoesNotExist` |
+| Several matches | Returns all of them | Raises `MultipleObjectsReturned` |
+
+In views I use `get_object_or_404()`, which is `get()` plus a 404 page when there is nothing to show. `FilterVersusGetTests` in `tracker/tests.py` shows each case.
+
+## The real data
+
+Nothing in the database is made up. `python manage.py train_runs --username <name>` loads two real datasets that ship with scikit-learn:
+
+- **Breast cancer diagnosis**: 569 patient records with 30 cell measurements each, classified as malignant or benign
+- **Handwritten digits**: 1,797 images of the digits 0 to 9, 8x8 pixels each
+
+For each one it trains 12 small neural networks (`MLPClassifier`) with different settings: 3 network shapes, 2 optimizers (SGD and Adam), and 2 learning rates. The accuracy stored on each run is measured on a test set the network never saw during training (25% of the data), and the loss is the final training loss reported by scikit-learn. The features are standardised, with the scaler fitted on the training data only.
+
+Some things I noticed while looking at the results, so they are not a surprise:
+
+- The **epochs** column is the number of passes the network actually took. It is at most 100, and it is lower when training stopped early because the loss stopped improving.
+- On the breast cancer dataset many runs share the same accuracy (96.5%). The test set only has 143 records, so each record is worth about 0.7 percentage points and runs land on the same values.
+- The random seed is fixed, so running the command again on a fresh database gives the same numbers. Running it again on the same database skips the runs that already exist.
+- `--quick` trains only 4 runs with a 30-epoch limit. Their names end in `-quick`, so they never stand in for a full run.
+
+The command uses a small `find_or_create()` helper written with `filter().first()`, to look for an object and create it only if it is missing. Django has a built-in `get_or_create()` that does this in one call.
 
 ## Linting and CI
 

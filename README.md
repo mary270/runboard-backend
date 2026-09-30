@@ -1,0 +1,110 @@
+# RunBoard Backend
+
+The Django backend for [RunBoard](https://github.com/mary270/runboard), my ML experiment tracker. It stores training runs in a real database, with user accounts, instead of in the browser.
+
+> This README is a skeleton. Each section is filled in by the PR that builds the related feature, and completed in the final docs PR.
+
+## Why a backend
+
+The React version of RunBoard keeps everything in the browser's localStorage. That means the runs only exist in one browser on one computer, there are no user accounts, and clearing the browser data deletes everything. This backend moves the data into a database on the server, so each user can log in and see their own projects and runs from anywhere.
+
+## Tech stack
+
+| Tool | Why I used it |
+|---|---|
+| Python 3.12 | The language Django runs on |
+| Django 6.1 | Comes with most of what a backend needs built in: ORM, migrations, admin, authentication, forms, and templates |
+| SQLite | A single-file database that ships with Python, so there is nothing to install. Django's ORM means switching to PostgreSQL later only changes the settings |
+| python-dotenv | Loads settings such as the secret key from a local `.env` file, so secrets stay out of the code |
+| Ruff | Linter and formatter, with Django-specific rules turned on |
+| GitHub Actions | Runs lint, Django's checks, and the tests on every pull request |
+
+## Getting started
+
+You need **Python 3.12 or newer**.
+
+```bash
+git clone https://github.com/mary270/runboard-backend.git
+cd runboard-backend
+
+# Create and activate a virtual environment
+python -m venv .venv
+.venv\Scripts\activate        # Windows
+source .venv/bin/activate     # macOS / Linux
+
+# Install the packages
+pip install -r requirements-dev.txt
+
+# Create the database tables
+python manage.py migrate
+
+# Create an admin account for yourself
+python manage.py createsuperuser
+
+# Start the server
+python manage.py runserver
+```
+
+Then open http://localhost:8000. The admin site is at http://localhost:8000/admin/.
+
+### Settings
+
+The defaults work for local development with no extra setup. To override them, copy `.env.example` to `.env` and edit the values. The `.env` file is ignored by git.
+
+| Variable | What it does | Default |
+|---|---|---|
+| `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Must be set in production | A development-only key |
+| `DJANGO_DEBUG` | `true` shows detailed error pages. Must be `false` in production | `true` |
+| `DJANGO_ALLOWED_HOSTS` | Comma-separated host names the site can be served from | `localhost,127.0.0.1` |
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `python manage.py runserver` | Starts the development server |
+| `python manage.py makemigrations` | Writes migration files after a model changes |
+| `python manage.py migrate` | Applies migrations to the database |
+| `python manage.py createsuperuser` | Creates an admin account |
+| `python manage.py test` | Runs the tests |
+| `python manage.py check` | Checks the project for configuration problems |
+| `ruff check .` | Runs the linter |
+| `ruff format .` | Formats the code |
+
+## Project structure
+
+```
+config/        The Django project: settings, root URLs, WSGI and ASGI entry points
+accounts/      App for users. Holds the custom user model
+manage.py      Command-line tool for every Django command
+```
+
+More apps are added as features are built.
+
+## Django concepts used
+
+_A full table mapping each topic to its files is added in the final docs PR._
+
+| Concept | Where |
+|---|---|
+| Project vs app, settings, `INSTALLED_APPS` | `config/settings.py`, `accounts/` |
+| Database configuration | `DATABASES` in `config/settings.py` |
+| Custom user model (`AbstractUser`, `AUTH_USER_MODEL`) | `accounts/models.py`, `config/settings.py` |
+| Migrations | `accounts/migrations/0001_initial.py` |
+| Admin site | `accounts/admin.py` |
+| Tests with `TestCase` and the test client | `accounts/tests.py` |
+
+### Why the custom user model is in the first PR
+
+Django recommends setting up a custom user model at the very start of a project, even if the built-in one is enough. Almost every other table ends up pointing at the user table, so swapping it after the first migration is very hard. My `User` extends `AbstractUser` and adds nothing yet, so it behaves exactly like Django's default. It is there so I can add fields later without a painful migration.
+
+## Linting and CI
+
+Ruff checks the code for mistakes (unused imports, likely bugs, import order, Django-specific issues) and keeps the formatting consistent. Migration files are skipped because Django generates them.
+
+A GitHub Actions workflow runs on every pull request, including stacked PRs:
+
+1. `ruff check .`
+2. `ruff format --check .`
+3. `python manage.py check`
+4. `python manage.py makemigrations --check --dry-run` (fails if a model changed without a migration)
+5. `python manage.py test`

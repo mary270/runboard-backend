@@ -108,32 +108,42 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Tests with `TestCase` and the test client | `accounts/tests.py`, `tracker/tests.py` |
 | URL routing: `path()`, `include()`, `app_name` namespaces, named URLs | `config/urls.py`, `tracker/urls.py` |
 | URL parameters with path converters (`<slug:slug>`) | `tracker/urls.py`, `dataset_detail` in `tracker/views.py` |
-| Function-based views: `render`, `JsonResponse`, `redirect`, `Http404` | `tracker/views.py` |
+| Class-based views: `TemplateView`, `RedirectView`, `ListView`, `DetailView`, a plain `View`, and `as_view()` | `tracker/views.py`, `tracker/urls.py` |
+| Overriding `get_queryset()` and `get_context_data()` | `RunListView`, `DatasetDetailView` in `tracker/views.py` |
+| Pagination: `paginate_by`, `page_obj`, `is_paginated` | `RunListView`, `tracker/templates/tracker/_pagination.html` |
+| Mixins and the method resolution order | `NavSectionMixin` in `tracker/views.py` |
+| Default template and context names (`<app>/<model>_list.html`, `object_list`) | `DatasetListView`, `ProjectListView` |
+| HTTP method dispatch (`get()`, 405 responses) | `HealthView` in `tracker/views.py` |
+| `JsonResponse` | `HealthView` |
 | Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
 | Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
 | Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |
 | `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS` | `templates/base.html`, `config/settings.py` |
-| Context processors (`request` in every template) | `templates/_nav.html` highlights the current page |
+| Highlighting the current page from a value the view puts in the context (`nav_section`) | `templates/_nav.html`, `NavSectionMixin` |
 | Custom 404 page | `templates/404.html` |
 | Models: field types, `Meta`, `__str__`, `@property`, `get_absolute_url` | `tracker/models.py` |
 | Relationships: `ForeignKey`, `ManyToManyField`, `on_delete` (`CASCADE`, `PROTECT`), `related_name` | `tracker/models.py` |
 | Field options: `null` vs `blank`, `default`, `choices`, `unique`, validators, constraints | `tracker/models.py` |
 | Migrations: `makemigrations`, `migrate`, `sqlmigrate`, `showmigrations` | `tracker/migrations/0001_initial.py` |
 | ORM queries: `all`, `filter`, `exclude`, `order_by`, `first`, `count`, `exists`, lookups across relations | `tracker/views.py`, `tracker/tests.py` |
-| `filter()` vs `get()`, `DoesNotExist`, `MultipleObjectsReturned`, `get_object_or_404` | `tracker/views.py`, `FilterVersusGetTests` in `tracker/tests.py` |
+| `filter()` vs `get()`, `DoesNotExist`, `MultipleObjectsReturned` | `FilterVersusGetTests` in `tracker/tests.py`, `get_owner()` in `train_runs.py` |
 | Admin: `ModelAdmin`, `list_display`, `list_filter`, `search_fields`, `filter_horizontal` | `tracker/admin.py` |
 | Custom management command | `tracker/management/commands/train_runs.py` |
 
 ### Pages so far
 
-| Address | View | What it shows |
+| Address | View class | What it shows |
 |---|---|---|
-| `/` | `home` | Welcome page |
-| `/home/` | `legacy_home` | Redirects to `/` |
-| `/about/` | `about` | What RunBoard is |
-| `/datasets/` | `dataset_list` | The datasets in the database |
-| `/datasets/<slug>/` | `dataset_detail` | One dataset and its runs, best accuracy first, or a 404 if the slug is unknown |
-| `/health/` | `health` | `{"status": "ok"}` as JSON |
+| `/` | `HomeView` (`TemplateView`) | Welcome page and the datasets |
+| `/home/` | `LegacyHomeView` (`RedirectView`) | Redirects to `/` |
+| `/about/` | `AboutView` (`TemplateView`) | What RunBoard is |
+| `/datasets/` | `DatasetListView` (`ListView`) | The datasets in the database |
+| `/datasets/<slug>/` | `DatasetDetailView` (`DetailView`) | One dataset and its runs |
+| `/projects/` | `ProjectListView` (`ListView`) | All projects |
+| `/projects/<id>/` | `ProjectDetailView` (`DetailView`) | A project, its best run, and its runs |
+| `/runs/` | `RunListView` (`ListView`) | All runs, 10 per page, filterable with `?dataset=` and `?optimizer=` |
+| `/runs/<id>/` | `RunDetailView` (`DetailView`) | One run with its settings, results, tags, and notes |
+| `/health/` | `HealthView` (`View`) | `{"status": "ok"}` as JSON |
 | `/admin/` | Django admin | Admin site |
 
 ### Why the custom user model is in the first PR
@@ -149,6 +159,30 @@ Small pieces used in more than one place are partials, pulled in with `{% includ
 Django escapes every `{{ value }}` automatically, so text from a user or the URL can't inject HTML into the page.
 
 Tailwind CSS is loaded from a CDN script in `base.html`. That keeps the project free of a Node build step while I focus on Django. A production site would compile the CSS ahead of time.
+
+### Class-based views
+
+My first version of the views used functions. They are now classes. Django ships ready-made view classes for the common jobs, so I only set attributes and override the methods that need to behave differently.
+
+| Job | Class | Used for |
+|---|---|---|
+| Show a template | `TemplateView` | Home and about |
+| Redirect | `RedirectView` | `/home/` to `/` |
+| List rows | `ListView` | Datasets, projects, runs |
+| Show one row | `DetailView` | A dataset, a project, a run |
+| Anything else | `View` | The JSON health check |
+
+Things worth knowing:
+
+- **`as_view()`**: a class is not a function, so `urls.py` calls `SomeView.as_view()` to get one Django can call.
+- **Naming conventions**: a `ListView` on `Run` looks for `tracker/run_list.html` and a `DetailView` for `tracker/run_detail.html`, so most of my views don't set `template_name`. The context has `object_list` and `run_list` (or `object` and `run`), and `context_object_name` renames them.
+- **`get_queryset()`** decides which rows a list shows. `RunListView` overrides it to filter by `?dataset=` and `?optimizer=`, and ignores an optimizer that isn't real instead of failing.
+- **`get_context_data()`** adds extra values for the template. `DatasetDetailView` adds the dataset's runs, and `RunListView` adds the filter options.
+- **Pagination**: `paginate_by = 10` gives the template `page_obj` and `is_paginated`. It needs a fixed order, which `Run.Meta.ordering` provides. A page that doesn't exist is a 404. The page links keep the current filters, by building a `query_string` without the old page number.
+- **Mixins**: `NavSectionMixin` adds `nav_section` to the context so the navigation knows which link to highlight. It is listed before the generic view (`class DatasetListView(NavSectionMixin, ListView)`), because Python looks for a method in the parents from left to right (the MRO). Its `get_context_data()` calls `super()`, which carries on to the `ListView`'s.
+- **HTTP methods**: Django calls the class method that matches the request, so a view without `post()` answers a POST with 405. `HealthView` sets `http_method_names` to only allow GET and HEAD. In a real browser a POST is stopped earlier by Django's CSRF protection (403). The test client skips that check, so the tests see the 405.
+
+Create, update, and delete views are not here yet. They need forms, and the site has no login until the authentication PR, so adding them now would let anyone edit and delete data. All the views in this PR only read.
 
 ## The database
 
@@ -186,7 +220,7 @@ Django has no `find()`. The closest thing is `filter()`, and it behaves very dif
 | No match | An empty QuerySet | Raises `DoesNotExist` |
 | Several matches | Returns all of them | Raises `MultipleObjectsReturned` |
 
-In views I use `get_object_or_404()`, which is `get()` plus a 404 page when there is nothing to show. `FilterVersusGetTests` in `tracker/tests.py` shows each case.
+In the detail views, `DetailView` calls `get()` for me and turns `DoesNotExist` into a 404 page. `FilterVersusGetTests` in `tracker/tests.py` shows each case.
 
 ## The real data
 

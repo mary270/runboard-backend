@@ -83,6 +83,9 @@ class Project(models.Model):
     def __str__(self):
         return self.name
 
+    def get_absolute_url(self):
+        return reverse('tracker:project_detail', args=[self.pk])
+
     @property
     def best_run(self):
         """The run with the highest accuracy, or None if the project has no runs."""
@@ -138,6 +141,9 @@ class Run(models.Model):
 
     def __str__(self):
         return f'{self.name} ({self.accuracy_percent})'
+
+    def get_absolute_url(self):
+        return reverse('tracker:run_detail', args=[self.pk])
 
     @property
     def accuracy_percent(self):

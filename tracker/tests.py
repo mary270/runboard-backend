@@ -1,3 +1,4 @@
+import re
 from io import StringIO
 
 from django.contrib.auth import get_user_model
@@ -58,17 +59,33 @@ class UrlTests(SimpleTestCase):
         self.assertEqual(reverse('tracker:about'), '/about/')
         self.assertEqual(reverse('tracker:dataset_list'), '/datasets/')
         self.assertEqual(reverse('tracker:dataset_detail', args=['digits']), '/datasets/digits/')
+        self.assertEqual(reverse('tracker:project_list'), '/projects/')
+        self.assertEqual(reverse('tracker:project_detail', args=[3]), '/projects/3/')
+        self.assertEqual(reverse('tracker:run_list'), '/runs/')
+        self.assertEqual(reverse('tracker:run_detail', args=[7]), '/runs/7/')
         self.assertEqual(reverse('tracker:health'), '/health/')
 
-    def test_addresses_resolve_to_the_expected_views(self):
-        self.assertIs(resolve('/').func, views.home)
-        self.assertIs(resolve('/datasets/').func, views.dataset_list)
+    def test_addresses_resolve_to_class_based_views(self):
+        # as_view() returns a function that remembers its class in view_class.
+        self.assertIs(resolve('/').func.view_class, views.HomeView)
+        self.assertIs(resolve('/datasets/').func.view_class, views.DatasetListView)
+        self.assertIs(resolve('/runs/').func.view_class, views.RunListView)
+        self.assertIs(resolve('/health/').func.view_class, views.HealthView)
 
     def test_slug_is_captured_from_the_address(self):
         match = resolve('/datasets/breast-cancer/')
 
-        self.assertIs(match.func, views.dataset_detail)
+        self.assertIs(match.func.view_class, views.DatasetDetailView)
         self.assertEqual(match.kwargs, {'slug': 'breast-cancer'})
+
+    def test_primary_key_is_captured_as_an_integer(self):
+        match = resolve('/runs/12/')
+
+        self.assertIs(match.func.view_class, views.RunDetailView)
+        self.assertEqual(match.kwargs, {'pk': 12})
+
+    def test_a_non_numeric_primary_key_does_not_match(self):
+        self.assertEqual(self.client.get('/runs/abc/').status_code, 404)
 
 
 class ModelStrAndPropertyTests(TestCase):
@@ -389,6 +406,16 @@ class HealthViewTests(SimpleTestCase):
         self.assertEqual(response['Content-Type'], 'application/json')
         self.assertEqual(response.json(), {'status': 'ok'})
 
+    def test_head_requests_are_allowed(self):
+        self.assertEqual(self.client.head(reverse('tracker:health')).status_code, 200)
+
+    def test_other_methods_get_405(self):
+        # A plain View only answers the methods that have a matching method or are listed.
+        response = self.client.post(reverse('tracker:health'))
+
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(response['Allow'], 'GET, HEAD')
+
 
 class AdminTests(TestCase):
     def setUp(self):
@@ -485,3 +512,240 @@ class TrainRunsCommandTests(TestCase):
         )
 
         self.assertEqual(first, second)
+
+
+def current_nav_link(response):
+    """The text of the navigation link marked aria-current="page", or None."""
+    match = re.search(
+        r'<a\b[^>]*aria-current="page"[^>]*>\s*(\w+)\s*</a>', response.content.decode(), re.S
+    )
+    return match.group(1) if match else None
+
+
+class NavSectionMixinTests(TestCase):
+    """NavSectionMixin puts nav_section in the context, so the right link is highlighted."""
+
+    def setUp(self):
+        self.project = make_project()
+        self.run = make_run(self.project)
+
+    def test_each_page_highlights_its_own_section(self):
+        pages = {
+            reverse('tracker:home'): 'Home',
+            reverse('tracker:about'): 'About',
+            reverse('tracker:dataset_list'): 'Datasets',
+            reverse('tracker:dataset_detail', args=['digits']): 'Datasets',
+            reverse('tracker:project_list'): 'Projects',
+            reverse('tracker:project_detail', args=[self.project.pk]): 'Projects',
+            reverse('tracker:run_list'): 'Runs',
+            reverse('tracker:run_detail', args=[self.run.pk]): 'Runs',
+        }
+        for address, expected in pages.items():
+            with self.subTest(address=address):
+                response = self.client.get(address)
+
+                self.assertEqual(current_nav_link(response), expected)
+
+    def test_the_mixin_adds_nav_section_to_the_context(self):
+        response = self.client.get(reverse('tracker:project_list'))
+
+        self.assertEqual(response.context['nav_section'], 'projects')
+
+    def test_a_page_without_the_mixin_highlights_nothing(self):
+        response = self.client.get('/no-such-page/')
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIsNone(current_nav_link(response))
+
+    def test_mixin_comes_before_the_generic_view_in_the_mro(self):
+        order = views.DatasetListView.__mro__
+
+        self.assertLess(order.index(views.NavSectionMixin), order.index(views.ListView))
+
+
+class GenericViewBehaviourTests(TestCase):
+    def test_a_list_view_answers_only_the_methods_it_defines(self):
+        response = self.client.post(reverse('tracker:dataset_list'))
+
+        self.assertEqual(response.status_code, 405)
+
+    def test_legacy_home_is_a_temporary_redirect(self):
+        response = self.client.get(reverse('tracker:legacy_home'))
+
+        self.assertRedirects(response, reverse('tracker:home'), status_code=302)
+
+    def test_the_default_template_name_follows_the_model_name(self):
+        make_dataset()
+
+        list_response = self.client.get(reverse('tracker:dataset_list'))
+        detail_response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
+
+        self.assertTemplateUsed(list_response, 'tracker/dataset_list.html')
+        self.assertTemplateUsed(detail_response, 'tracker/dataset_detail.html')
+
+    def test_context_object_name_renames_the_variable(self):
+        make_dataset()
+
+        response = self.client.get(reverse('tracker:dataset_list'))
+
+        self.assertEqual(list(response.context['datasets']), list(Dataset.objects.all()))
+        # The default names are still added by Django as well.
+        self.assertEqual(list(response.context['object_list']), list(Dataset.objects.all()))
+
+
+class ProjectViewTests(TestCase):
+    def test_list_shows_projects_with_run_count_and_best_accuracy(self):
+        project = make_project()
+        make_run(project, name='a', accuracy=90)
+        make_run(project, name='b', accuracy=97.5)
+
+        response = self.client.get(reverse('tracker:project_list'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/project_list.html')
+        self.assertContains(response, 'Digits baseline')
+        self.assertContains(response, '2 runs')
+        self.assertContains(response, 'best 97.5%')
+        self.assertContains(response, project.get_absolute_url())
+
+    def test_list_is_empty_until_projects_exist(self):
+        response = self.client.get(reverse('tracker:project_list'))
+
+        self.assertContains(response, 'No projects yet.')
+
+    def test_detail_shows_the_project_its_best_run_and_its_runs(self):
+        project = make_project()
+        make_run(project, name='worse', accuracy=90)
+        best = make_run(project, name='better', accuracy=99)
+
+        response = self.client.get(project.get_absolute_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/_runs_table.html')
+        self.assertEqual([run.name for run in response.context['runs']], ['better', 'worse'])
+        self.assertContains(response, best.get_absolute_url())
+        self.assertContains(response, '99.0%')
+
+    def test_detail_only_lists_that_projects_runs(self):
+        project = make_project(name='First')
+        other = make_project(owner=project.owner, dataset=project.dataset, name='Second')
+        make_run(project, name='mine')
+        make_run(other, name='theirs')
+
+        response = self.client.get(project.get_absolute_url())
+
+        self.assertContains(response, 'mine')
+        self.assertNotContains(response, 'theirs')
+
+    def test_detail_without_runs_shows_a_message(self):
+        response = self.client.get(make_project().get_absolute_url())
+
+        self.assertContains(response, 'No runs in this project yet.')
+
+    def test_detail_returns_404_for_an_unknown_project(self):
+        self.assertEqual(self.client.get('/projects/999/').status_code, 404)
+
+
+class RunListViewTests(TestCase):
+    def setUp(self):
+        self.project = make_project()
+        for number in range(12):
+            make_run(self.project, name=f'run-{number:02d}', accuracy=80 + number)
+
+    def test_the_list_is_paginated_ten_at_a_time(self):
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/run_list.html')
+        self.assertTrue(response.context['is_paginated'])
+        self.assertEqual(len(response.context['runs']), 10)
+        self.assertEqual(response.context['page_obj'].paginator.count, 12)
+        self.assertContains(response, 'Page 1 of 2')
+
+    def test_runs_are_ordered_best_accuracy_first_across_pages(self):
+        first_page = self.client.get(reverse('tracker:run_list'))
+        second_page = self.client.get(reverse('tracker:run_list'), {'page': 2})
+
+        self.assertEqual(first_page.context['runs'][0].name, 'run-11')
+        self.assertEqual([run.name for run in second_page.context['runs']], ['run-01', 'run-00'])
+
+    def test_a_page_that_does_not_exist_is_a_404(self):
+        self.assertEqual(
+            self.client.get(reverse('tracker:run_list'), {'page': 99}).status_code, 404
+        )
+
+    def test_the_last_page_can_be_asked_for_by_name(self):
+        response = self.client.get(reverse('tracker:run_list'), {'page': 'last'})
+
+        self.assertEqual(response.context['page_obj'].number, 2)
+
+    def test_filtering_by_optimizer(self):
+        make_run(self.project, name='sgd-run', optimizer=Optimizer.SGD)
+
+        response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'sgd'})
+
+        self.assertEqual([run.name for run in response.context['runs']], ['sgd-run'])
+        self.assertContains(response, '1 run')
+
+    def test_filtering_by_dataset(self):
+        other_dataset = make_dataset(slug='breast-cancer', name='Breast cancer diagnosis')
+        other_project = make_project(owner=self.project.owner, dataset=other_dataset, name='Other')
+        make_run(other_project, name='cancer-run')
+
+        response = self.client.get(reverse('tracker:run_list'), {'dataset': 'breast-cancer'})
+
+        self.assertEqual([run.name for run in response.context['runs']], ['cancer-run'])
+
+    def test_an_invalid_optimizer_is_ignored(self):
+        response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'rmsprop'})
+
+        self.assertEqual(response.context['page_obj'].paginator.count, 12)
+
+    def test_filters_with_no_match_show_a_message(self):
+        response = self.client.get(reverse('tracker:run_list'), {'dataset': 'imagenet'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'No runs match these filters.')
+
+    def test_the_chosen_filters_stay_selected_in_the_form(self):
+        response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'adam'})
+
+        self.assertEqual(response.context['selected_optimizer'], 'adam')
+        self.assertContains(response, '<option value="adam" selected>Adam</option>', html=True)
+        self.assertContains(response, 'Clear filters')
+
+    def test_page_links_keep_the_filters_but_not_the_old_page_number(self):
+        response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'adam', 'page': 1})
+
+        self.assertEqual(response.context['query_string'], 'optimizer=adam')
+        self.assertContains(response, '?optimizer=adam&amp;page=2')
+
+
+class RunDetailViewTests(TestCase):
+    def test_detail_shows_settings_results_tags_and_notes(self):
+        run = make_run(make_project(), name='mlp-32-adam', accuracy=96.54, notes='A good run.')
+        run.tags.add(Tag.objects.create(name='Adam'))
+
+        response = self.client.get(run.get_absolute_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/run_detail.html')
+        self.assertEqual(response.context['run'], run)
+        self.assertContains(response, 'mlp-32-adam')
+        self.assertContains(response, '96.5%')
+        self.assertContains(response, 'Adam')
+        self.assertContains(response, 'A good run.')
+        self.assertContains(response, 'Digits baseline')
+
+    def test_detail_handles_a_missing_loss_tags_and_notes(self):
+        run = make_run(make_project(), loss=None)
+
+        response = self.client.get(run.get_absolute_url())
+
+        self.assertContains(response, 'No tags.')
+        self.assertContains(response, 'No notes.')
+        self.assertContains(response, '—')
+        self.assertNotContains(response, 'None')
+
+    def test_detail_returns_404_for_an_unknown_run(self):
+        self.assertEqual(self.client.get('/runs/999/').status_code, 404)

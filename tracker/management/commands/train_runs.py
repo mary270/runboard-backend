@@ -20,7 +20,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import StandardScaler
 
-from tracker.models import Dataset, MLModel, Optimizer, Project, Run, Tag
+from tracker.models import Dataset, ImageDataset, MLModel, Optimizer, Project, Run, Tag
 
 RANDOM_STATE = 42
 TEST_SIZE = 0.25
@@ -42,6 +42,8 @@ DATASET_SPECS = [
         'task': 'Recognise which digit (0 to 9) is written in an 8x8 pixel image.',
         'project_name': 'Digits baseline',
         'loader': load_digits,
+        # Images get their own kind of dataset, with a width and a height.
+        'image_size': (8, 8),
     },
 ]
 
@@ -117,18 +119,20 @@ class Command(BaseCommand):
         data = spec['loader']()
         features, labels = data.data, data.target
 
-        dataset, _ = find_or_create(
-            Dataset,
-            slug=spec['slug'],
-            defaults={
-                'name': spec['name'],
-                'source': spec['source'],
-                'task': spec['task'],
-                'samples': features.shape[0],
-                'features': features.shape[1],
-                'classes': len(np.unique(labels)),
-            },
-        )
+        defaults = {
+            'name': spec['name'],
+            'source': spec['source'],
+            'task': spec['task'],
+            'samples': features.shape[0],
+            'features': features.shape[1],
+            'classes': len(np.unique(labels)),
+        }
+        model = Dataset
+        if 'image_size' in spec:
+            # Creating an ImageDataset creates its Dataset row as well.
+            model = ImageDataset
+            defaults['image_width'], defaults['image_height'] = spec['image_size']
+        dataset, _ = find_or_create(model, slug=spec['slug'], defaults=defaults)
         project, _ = find_or_create(
             Project, owner=owner, name=spec['project_name'], defaults={'dataset': dataset}
         )

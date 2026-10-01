@@ -1,8 +1,20 @@
 from django.contrib import admin
-from django.contrib.auth.admin import UserAdmin
+from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 
 from .models import User
 
-# UserAdmin gives the custom user the same admin screens as Django's built-in user,
-# including the secure "change password" form.
-admin.site.register(User, UserAdmin)
+
+@admin.register(User)
+class UserAdmin(DjangoUserAdmin):
+    """Django's user admin (including the secure password form) plus the profile fields."""
+
+    fieldsets = (
+        *DjangoUserAdmin.fieldsets,
+        ('Profile', {'fields': ('display_name', 'institution', 'bio')}),
+    )
+    add_fieldsets = (
+        *DjangoUserAdmin.add_fieldsets,
+        ('Profile', {'fields': ('display_name', 'institution')}),
+    )
+    list_display = ('username', 'display_name', 'institution', 'is_staff')
+    search_fields = (*DjangoUserAdmin.search_fields, 'display_name', 'institution')

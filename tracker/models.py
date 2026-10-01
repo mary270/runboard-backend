@@ -15,6 +15,23 @@ from django.db import models
 from django.urls import reverse
 
 
+class TimeStampedModel(models.Model):
+    """An abstract base class: fields shared by several models, written once.
+
+    abstract = True means Django makes no table for this class. Each model that
+    inherits from it gets these columns in its own table.
+    """
+
+    # auto_now_add sets the date once, when the row is created.
+    created_at = models.DateTimeField(auto_now_add=True)
+    # auto_now sets it again on every save(). QuerySet.update() does not call save(),
+    # so it does not refresh this column.
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        abstract = True
+
+
 class Dataset(models.Model):
     """A real dataset the experiments are trained on."""
 
@@ -40,6 +57,36 @@ class Dataset(models.Model):
         """True when the task has two classes, such as malignant or benign."""
         return self.classes == 2
 
+    @property
+    def image_size(self):
+        """(width, height) in pixels if this is an image dataset, otherwise None.
+
+        A child row is found through the reverse one-to-one link `imagedataset`. When
+        there is none, Django raises ImageDataset.DoesNotExist.
+        """
+        try:
+            image_dataset = self.imagedataset
+        except ImageDataset.DoesNotExist:
+            return None
+        return image_dataset.image_width, image_dataset.image_height
+
+
+class ImageDataset(Dataset):
+    """A dataset made of images.
+
+    This is multi-table inheritance: ImageDataset has its own table with only the extra
+    columns, linked one-to-one to the Dataset row. Creating an ImageDataset creates both
+    rows, and every ImageDataset is also a Dataset. A table of numbers, such as the breast
+    cancer data, stays a plain Dataset.
+    """
+
+    image_width = models.PositiveIntegerField()
+    image_height = models.PositiveIntegerField()
+
+    @property
+    def pixels(self):
+        return self.image_width * self.image_height
+
 
 class MLModel(models.Model):
     """A neural network shape, for example a single hidden layer of 64 units."""
@@ -62,7 +109,7 @@ class MLModel(models.Model):
         return tuple(int(size) for size in self.hidden_layers.split(','))
 
 
-class Project(models.Model):
+class Project(TimeStampedModel):
     """A group of runs on one dataset, owned by one user."""
 
     # on_delete=CASCADE: deleting the owner deletes their projects.
@@ -72,7 +119,6 @@ class Project(models.Model):
     # on_delete=PROTECT: a dataset that projects use cannot be deleted.
     dataset = models.ForeignKey(Dataset, on_delete=models.PROTECT, related_name='projects')
     name = models.CharField(max_length=100)
-    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ['name']
@@ -111,7 +157,11 @@ class Optimizer(models.TextChoices):
     ADAM = 'adam', 'Adam'
 
 
-class Run(models.Model):
+# A run counts as a top run at or above this test accuracy (percent).
+TOP_ACCURACY = 98.0
+
+
+class Run(TimeStampedModel):
     """One training run: the settings used and the results measured."""
 
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='runs')
@@ -131,7 +181,6 @@ class Run(models.Model):
     # For text, Django stores an empty string rather than NULL, so only blank=True.
     notes = models.TextField(blank=True)
     tags = models.ManyToManyField(Tag, blank=True, related_name='runs')
-    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ['-accuracy', 'name']
@@ -148,3 +197,21 @@ class Run(models.Model):
     @property
     def accuracy_percent(self):
         return f'{self.accuracy:.1f}%'
+
+    @property
+    def is_top(self):
+        return self.accuracy >= TOP_ACCURACY
+
+
+class TopRun(Run):
+    """A proxy model: the same table and rows as Run, with different Python behaviour.
+
+    proxy = True means no new table. A proxy can have its own default ordering, methods,
+    and admin page. Here the admin lists only the top runs, ranked by accuracy and then by
+    fewest epochs, which is not how Run orders its rows.
+    """
+
+    class Meta:
+        proxy = True
+        verbose_name = 'top run'
+        ordering = ['-accuracy', 'epochs', 'name']

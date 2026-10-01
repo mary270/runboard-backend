@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib.auth.forms import AuthenticationForm, UserCreationForm
 
 from config.forms import TailwindFormMixin
@@ -24,3 +25,15 @@ class SignUpForm(TailwindFormMixin, UserCreationForm):
     class Meta(UserCreationForm.Meta):
         model = User
         fields = ('username',)
+
+
+class ProfileForm(TailwindFormMixin, forms.ModelForm):
+    """Edit the profile fields of a user. The username and password are not on this form."""
+
+    class Meta:
+        model = User
+        fields = ['display_name', 'institution', 'bio']
+        widgets = {'bio': forms.Textarea(attrs={'rows': 4})}
+        help_texts = {
+            'display_name': 'Shown in the header instead of your username.',
+        }

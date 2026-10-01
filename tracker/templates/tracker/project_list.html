@@ -23,10 +23,9 @@
           {{ project.dataset.name }} · owned by {{ project.owner.username }}
         </p>
         <p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
-          {{ project.runs.count }} run{{ project.runs.count|pluralize }}
-          {% with best=project.best_run %}
-            {% if best %}· best {{ best.accuracy_percent }}{% endif %}
-          {% endwith %}
+          {# run_count and best_accuracy are stored on the project, so this costs no queries. #}
+          {{ project.run_count }} run{{ project.run_count|pluralize }}
+          {% if project.best_accuracy is not None %}· best {{ project.best_accuracy|floatformat:1 }}%{% endif %}
         </p>
       </article>
     {% empty %}

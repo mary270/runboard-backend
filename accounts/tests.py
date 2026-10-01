@@ -341,7 +341,7 @@ class ProfileViewTests(TestCase):
 
     def test_the_counts_only_include_the_users_own_projects_and_runs(self):
         dataset = Dataset.objects.create(
-            slug='digits', name='Digits', source='s', task='t', samples=1, features=1, classes=10
+            slug='digits', name='Digits', source='s', task='t', samples=1000, features=1, classes=10
         )
         model = MLModel.objects.create(name='MLP 32', hidden_layers='32')
         mine = Project.objects.create(owner=self.user, dataset=dataset, name='Mine')

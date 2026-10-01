@@ -183,9 +183,12 @@ class Command(BaseCommand):
                 optimizer=optimizer,
                 learning_rate=learning_rate,
                 batch_size=BATCH_SIZE,
-                epochs=classifier.n_iter_,
-                accuracy=round(classifier.score(x_test, y_test) * 100, 2),
-                loss=round(classifier.loss_, 4),
+                # scikit-learn and numpy return numpy numbers. They are converted to plain
+                # Python numbers, because Run.save() validates, and the model's checks expect
+                # ordinary values.
+                epochs=int(classifier.n_iter_),
+                accuracy=float(round(classifier.score(x_test, y_test) * 100, 2)),
+                loss=float(round(classifier.loss_, 4)),
                 notes=f'Trained with scikit-learn MLPClassifier, seed {RANDOM_STATE}.',
             )
             layer_count = len(network.layer_sizes)

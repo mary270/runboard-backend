@@ -29,7 +29,7 @@ from django.views.generic import (
 )
 
 from .forms import ProjectForm, RunFilterForm, RunForm
-from .models import Dataset, Optimizer, Project, Run
+from .models import TOP_ACCURACY, Dataset, Optimizer, Project, Run
 
 
 class NavSectionMixin:
@@ -55,14 +55,14 @@ class OwnProjectsMixin:
     """
 
     def get_queryset(self):
-        return Project.objects.filter(owner=self.request.user)
+        return Project.objects.for_user(self.request.user)
 
 
 class OwnRunsMixin:
     """Only let a user reach their own runs. Someone else's run is a 404."""
 
     def get_queryset(self):
-        return Run.objects.filter(project__owner=self.request.user)
+        return Run.objects.for_user(self.request.user)
 
 
 class HomeView(NavSectionMixin, TemplateView):
@@ -75,9 +75,7 @@ class HomeView(NavSectionMixin, TemplateView):
         # Runs are private, so the count is the logged-in user's own. It is None for a
         # visitor who is not logged in.
         user = self.request.user
-        context['run_count'] = (
-            Run.objects.filter(project__owner=user).count() if user.is_authenticated else None
-        )
+        context['run_count'] = Run.objects.for_user(user).count() if user.is_authenticated else None
         return context
 
 
@@ -127,12 +125,8 @@ class DatasetDetailView(NavSectionMixin, DetailView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        user = self.request.user
-        if user.is_authenticated:
-            # "project__dataset" and "project__owner" follow the foreign keys from Run.
-            context['runs'] = Run.objects.filter(project__dataset=self.object, project__owner=user)
-        else:
-            context['runs'] = Run.objects.none()
+        # for_user() already returns no runs for a visitor who is not logged in.
+        context['runs'] = Run.objects.for_user(self.request.user).on_dataset(self.object)
         return context
 
 
@@ -155,7 +149,7 @@ class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, D
 
 
 class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
-    """The user's own runs, filterable from the address (/runs/?dataset=digits&optimizer=adam).
+    """The user's own runs, filterable from the address (/runs/?dataset=digits&top=on).
 
     paginate_by splits the rows into pages and adds `page_obj` and `is_paginated` to the
     context. Pagination needs a stable order, which Run.Meta.ordering provides.
@@ -178,10 +172,13 @@ class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
         if self.filter_form.is_valid():
             dataset = self.filter_form.cleaned_data['dataset']
             optimizer = self.filter_form.cleaned_data['optimizer']
+            # The queryset comes from Run.objects, so the RunQuerySet methods chain here.
             if dataset:
-                queryset = queryset.filter(project__dataset=dataset)
+                queryset = queryset.on_dataset(dataset)
             if optimizer:
                 queryset = queryset.filter(optimizer=optimizer)
+            if self.filter_form.cleaned_data['top']:
+                queryset = queryset.top()
         return queryset
 
     def get_context_data(self, **kwargs):
@@ -191,6 +188,7 @@ class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
         params = self.request.GET.copy()
         params.pop('page', None)
         context['query_string'] = params.urlencode()
+        context['top_accuracy'] = TOP_ACCURACY
         return context
 
 
@@ -251,8 +249,7 @@ class RunCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, Cr
         # /runs/new/?project=3 picks project 3 in the form, but only if it is the user's.
         project_id = self.request.GET.get('project', '')
         if project_id.isdigit():
-            owned = Project.objects.filter(pk=project_id, owner=self.request.user)
-            if owned.exists():
+            if Project.objects.for_user(self.request.user).filter(pk=project_id).exists():
                 initial['project'] = int(project_id)
         return initial
 
@@ -263,7 +260,7 @@ class RunCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, Cr
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['has_projects'] = Project.objects.filter(owner=self.request.user).exists()
+        context['has_projects'] = Project.objects.for_user(self.request.user).exists()
         return context
 
 

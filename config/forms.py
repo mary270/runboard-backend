@@ -15,8 +15,8 @@ class TailwindFormMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         for field in self.fields.values():
-            # Checkboxes are styled by the browser and drawn as a list, not as one input.
-            if isinstance(field.widget, forms.CheckboxSelectMultiple):
+            # Checkboxes are styled by the browser, not as a full-width text input.
+            if isinstance(field.widget, (forms.CheckboxSelectMultiple, forms.CheckboxInput)):
                 continue
             existing = field.widget.attrs.get('class', '')
             field.widget.attrs['class'] = f'{existing} {INPUT_CLASSES}'.strip()

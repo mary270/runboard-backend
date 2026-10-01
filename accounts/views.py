@@ -72,7 +72,7 @@ class ProfileView(LoginRequiredMixin, DetailView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        runs = Run.objects.filter(project__owner=self.request.user)
+        runs = Run.objects.for_user(self.request.user)
         context['project_count'] = self.request.user.projects.count()
         context['run_count'] = runs.count()
         context['best_run'] = runs.first()  # Run is ordered best accuracy first

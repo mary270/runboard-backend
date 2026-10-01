@@ -1,4 +1,4 @@
-{# A partial: one form field with its label, help text, and error messages. #}
+{# A partial: one form field with its label, help text, and error messages. Used by every app. #}
 <div>
   {% if field.widget_type == 'checkboxselectmultiple' %}
     {# A group of checkboxes gets a fieldset and legend instead of a single label. #}
@@ -13,7 +13,7 @@
     {{ field }}
   {% endif %}
   {% if field.help_text %}
-    <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ field.help_text }}</p>
+    <div class="mt-1 text-xs text-slate-500 dark:text-slate-400 [&_ul]:list-disc [&_ul]:pl-4">{{ field.help_text }}</div>
   {% endif %}
   {% for error in field.errors %}
     <p class="mt-1 text-sm text-red-600 dark:text-red-400" role="alert">{{ error }}</p>

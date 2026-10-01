@@ -34,19 +34,24 @@
 
   <p class="mt-6 text-sm text-slate-500 dark:text-slate-400">Source: {{ dataset.source }}</p>
 
-  <h2 class="mt-8 font-semibold">Runs</h2>
+  <h2 class="mt-8 font-semibold">Your runs</h2>
   <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
     Real training results, best accuracy first. Accuracy is measured on test data the
     network never saw while training.
   </p>
 
-  {% if runs %}
+  {% if not user.is_authenticated %}
+    <div class="mt-4 rounded-xl border border-dashed border-slate-300 px-6 py-10 text-center text-sm text-slate-500 dark:border-slate-700">
+      <a href="{% url 'accounts:login' %}?next={{ request.path }}" class="text-indigo-600 underline dark:text-indigo-400">Log in</a>
+      to see your runs on this dataset.
+    </div>
+  {% elif runs %}
     <div class="mt-4">
       {% include 'tracker/_runs_table.html' with runs=runs mark_best=True show_project=True %}
     </div>
   {% else %}
     <div class="mt-4 rounded-xl border border-dashed border-slate-300 px-6 py-10 text-center text-sm text-slate-500 dark:border-slate-700">
-      No runs on this dataset yet.
+      You have no runs on this dataset yet.
     </div>
   {% endif %}
 {% endblock %}

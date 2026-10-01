@@ -10,9 +10,7 @@
         Every training run, best accuracy first.
       </p>
     </div>
-    {% if user.is_authenticated %}
-      <a href="{% url 'tracker:run_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Add run</a>
-    {% endif %}
+    <a href="{% url 'tracker:run_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Add run</a>
   </div>
 
   {# A plain GET form: submitting it puts the choices in the address, e.g. ?dataset=digits. #}
@@ -46,7 +44,14 @@
       {% include 'tracker/_pagination.html' %}
     {% else %}
       <div class="rounded-xl border border-dashed border-slate-300 px-6 py-10 text-center text-sm text-slate-500 dark:border-slate-700">
-        No runs match these filters.
+        {% if filter_form.has_changed %}
+          No runs match these filters.
+        {% else %}
+          You have no runs yet.
+          <a href="{% url 'tracker:run_create' %}" class="text-indigo-600 underline dark:text-indigo-400">Add a run</a>,
+          or train the real experiments with
+          <code class="rounded bg-slate-200 px-1 dark:bg-slate-800">python manage.py train_runs --username {{ user.username }}</code>
+        {% endif %}
       </div>
     {% endif %}
   </div>

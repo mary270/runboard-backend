@@ -1,0 +1,23 @@
+{% extends 'base.html' %}
+
+{% block title %}Sign up | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <div class="mx-auto max-w-sm">
+    <h1 class="text-xl font-semibold sm:text-2xl">Sign up</h1>
+    <p class="mt-2 text-sm text-slate-600 dark:text-slate-400">Create an account to keep your own projects and runs.</p>
+
+    <form method="post" class="mt-6 space-y-4">
+      {% csrf_token %}
+      {% for field in form %}
+        {% include '_form_field.html' with field=field %}
+      {% endfor %}
+      <button type="submit" class="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Create account</button>
+    </form>
+
+    <p class="mt-6 text-sm text-slate-600 dark:text-slate-400">
+      Already have an account?
+      <a href="{% url 'accounts:login' %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Log in</a>
+    </p>
+  </div>
+{% endblock %}

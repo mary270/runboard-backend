@@ -35,7 +35,7 @@ def make_dataset(slug='digits', name='Handwritten digits', **overrides):
 
 
 def make_project(owner=None, dataset=None, name='Digits baseline'):
-    owner = owner or User.objects.create_user(username='maryam', password='a-strong-passphrase')
+    owner = owner or User.objects.get_or_create(username='maryam')[0]
     return Project.objects.create(owner=owner, dataset=dataset or make_dataset(), name=name)
 
 
@@ -54,6 +54,15 @@ def make_run(project, ml_model=None, name='mlp-32-adam', accuracy=95.0, **overri
     }
     values.update(overrides)
     return Run.objects.create(**values)
+
+
+class LoggedInTestCase(TestCase):
+    """A TestCase whose client is logged in as "maryam", the default owner of make_project()."""
+
+    def setUp(self):
+        super().setUp()
+        self.owner = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.owner)
 
 
 class UrlTests(SimpleTestCase):
@@ -268,14 +277,24 @@ class PageViewTests(TestCase):
         self.assertContains(response, 'No datasets yet.')
         self.assertContains(response, 'train_runs')
 
-    def test_home_counts_runs_and_datasets(self):
+    def test_home_counts_the_logged_in_users_runs_and_the_datasets(self):
         project = make_project()
         make_run(project, name='a')
         make_run(project, name='b')
+        self.client.force_login(project.owner)
 
         response = self.client.get(reverse('tracker:home'))
 
-        self.assertContains(response, '2 runs trained on 1 real dataset.')
+        self.assertContains(response, 'You have 2 runs, trained on 1 real dataset.')
+
+    def test_home_asks_visitors_to_log_in_instead_of_counting_runs(self):
+        make_run(make_project())
+
+        response = self.client.get(reverse('tracker:home'))
+
+        self.assertContains(response, '1 real dataset to train on.')
+        self.assertContains(response, 'to see your own runs')
+        self.assertNotContains(response, 'You have')
 
     def test_about_page(self):
         response = self.client.get(reverse('tracker:about'))
@@ -290,7 +309,7 @@ class PageViewTests(TestCase):
         self.assertRedirects(response, reverse('tracker:home'))
 
 
-class DatasetViewTests(TestCase):
+class DatasetViewTests(LoggedInTestCase):
     def test_list_reads_datasets_from_the_database(self):
         make_dataset(slug='digits', name='Handwritten digits', samples=1797)
         make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
@@ -350,7 +369,7 @@ class DatasetViewTests(TestCase):
 
         response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
 
-        self.assertContains(response, 'No runs on this dataset yet.')
+        self.assertContains(response, 'You have no runs on this dataset yet.')
 
     def test_detail_returns_a_styled_404_for_an_unknown_dataset(self):
         response = self.client.get(reverse('tracker:dataset_detail', args=['imagenet']))
@@ -525,10 +544,11 @@ def current_nav_link(response):
     return match.group(1) if match else None
 
 
-class NavSectionMixinTests(TestCase):
+class NavSectionMixinTests(LoggedInTestCase):
     """NavSectionMixin puts nav_section in the context, so the right link is highlighted."""
 
     def setUp(self):
+        super().setUp()
         self.project = make_project()
         self.run = make_run(self.project)
 
@@ -596,7 +616,7 @@ class GenericViewBehaviourTests(TestCase):
         self.assertEqual(list(response.context['object_list']), list(Dataset.objects.all()))
 
 
-class ProjectViewTests(TestCase):
+class ProjectViewTests(LoggedInTestCase):
     def test_list_shows_projects_with_run_count_and_best_accuracy(self):
         project = make_project()
         make_run(project, name='a', accuracy=90)
@@ -649,8 +669,9 @@ class ProjectViewTests(TestCase):
         self.assertEqual(self.client.get('/projects/999/').status_code, 404)
 
 
-class RunListViewTests(TestCase):
+class RunListViewTests(LoggedInTestCase):
     def setUp(self):
+        super().setUp()
         self.project = make_project()
         for number in range(12):
             make_run(self.project, name=f'run-{number:02d}', accuracy=80 + number)
@@ -713,6 +734,16 @@ class RunListViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'No runs match these filters.')
 
+    def test_a_new_user_without_runs_is_told_how_to_get_some(self):
+        newcomer = User.objects.create_user(username='newcomer', password='a-strong-passphrase')
+        self.client.force_login(newcomer)
+
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertContains(response, 'You have no runs yet.')
+        self.assertContains(response, 'train_runs --username newcomer')
+        self.assertNotContains(response, 'No runs match these filters.')
+
     def test_the_chosen_filters_stay_selected_in_the_form(self):
         response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'adam'})
 
@@ -728,7 +759,7 @@ class RunListViewTests(TestCase):
         self.assertContains(response, '?optimizer=adam&amp;page=2')
 
 
-class RunDetailViewTests(TestCase):
+class RunDetailViewTests(LoggedInTestCase):
     def test_detail_shows_settings_results_tags_and_notes(self):
         run = make_run(make_project(), name='mlp-32-adam', accuracy=96.54, notes='A good run.')
         run.tags.add(Tag.objects.create(name='Adam'))
@@ -970,6 +1001,10 @@ class WriteViewAccessTests(TestCase):
     def test_anonymous_visitors_are_sent_to_the_login_page(self):
         run = make_run(make_project())
         addresses = [
+            reverse('tracker:project_list'),
+            reverse('tracker:project_detail', args=[run.project.pk]),
+            reverse('tracker:run_list'),
+            reverse('tracker:run_detail', args=[run.pk]),
             reverse('tracker:project_create'),
             reverse('tracker:run_create'),
             reverse('tracker:run_update', args=[run.pk]),
@@ -982,7 +1017,7 @@ class WriteViewAccessTests(TestCase):
 
                     self.assertRedirects(
                         response,
-                        f'{reverse("admin:login")}?next={address}',
+                        f'{reverse("accounts:login")}?next={address}',
                         fetch_redirect_response=False,
                     )
         self.assertEqual(Run.objects.count(), 1)
@@ -1263,16 +1298,15 @@ class ProjectCreateViewTests(TestCase):
 
 
 class WriteLinksTests(TestCase):
-    """Add, edit, and delete links only appear for the people who can use them."""
+    """The add, edit, and delete links appear on the pages that only their owner can reach."""
 
     def setUp(self):
         self.owner = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.owner)
         self.project = make_project(owner=self.owner)
         self.run = make_run(self.project)
 
     def test_the_owner_sees_edit_delete_and_add_links(self):
-        self.client.force_login(self.owner)
-
         run_page = self.client.get(self.run.get_absolute_url())
         project_page = self.client.get(self.project.get_absolute_url())
 
@@ -1282,26 +1316,10 @@ class WriteLinksTests(TestCase):
             project_page, f'{reverse("tracker:run_create")}?project={self.project.pk}'
         )
 
-    def test_anonymous_visitors_and_other_users_see_no_write_links(self):
-        stranger = User.objects.create_user(username='stranger', password='a-strong-passphrase')
-        for viewer in [None, stranger]:
-            if viewer:
-                self.client.force_login(viewer)
-            with self.subTest(viewer=viewer):
-                run_page = self.client.get(self.run.get_absolute_url())
-                project_page = self.client.get(self.project.get_absolute_url())
-
-                self.assertNotContains(run_page, '/edit/')
-                self.assertNotContains(run_page, '/delete/')
-                self.assertNotContains(project_page, 'Add a run')
-
-    def test_logged_in_users_see_the_add_buttons_on_the_list_pages(self):
-        anonymous_runs = self.client.get(reverse('tracker:run_list'))
-        self.client.force_login(self.owner)
+    def test_the_list_pages_have_add_buttons(self):
         runs = self.client.get(reverse('tracker:run_list'))
         projects = self.client.get(reverse('tracker:project_list'))
 
-        self.assertNotContains(anonymous_runs, reverse('tracker:run_create'))
         self.assertContains(runs, reverse('tracker:run_create'))
         self.assertContains(projects, reverse('tracker:project_create'))
 
@@ -1336,3 +1354,79 @@ class InitialValuePrecedenceTests(TestCase):
         response = self.client.get(reverse('tracker:run_update', args=[self.run.pk]))
 
         self.assertEqual(response.context['form'].initial['name'], 'from-instance')
+
+
+class PrivacyTests(TestCase):
+    """Projects and runs belong to their owner. Datasets are shared."""
+
+    def setUp(self):
+        self.alice = User.objects.create_user(username='alice', password='a-strong-passphrase')
+        self.bob = User.objects.create_user(username='bob', password='a-strong-passphrase')
+        self.dataset = make_dataset()
+        self.alice_project = make_project(
+            owner=self.alice, dataset=self.dataset, name='Alice project'
+        )
+        self.bob_project = make_project(owner=self.bob, dataset=self.dataset, name='Bob project')
+        self.alice_run = make_run(self.alice_project, name='alice-run')
+        self.bob_run = make_run(self.bob_project, name='bob-run')
+
+    def test_each_user_only_sees_their_own_projects_and_runs_in_the_lists(self):
+        self.client.force_login(self.alice)
+
+        projects = self.client.get(reverse('tracker:project_list'))
+        runs = self.client.get(reverse('tracker:run_list'))
+
+        self.assertEqual(list(projects.context['projects']), [self.alice_project])
+        self.assertEqual(list(runs.context['runs']), [self.alice_run])
+        self.assertNotContains(projects, 'Bob project')
+        self.assertNotContains(runs, 'bob-run')
+
+    def test_someone_elses_pages_are_a_404_not_a_403(self):
+        self.client.force_login(self.alice)
+
+        for address in [
+            self.bob_project.get_absolute_url(),
+            self.bob_run.get_absolute_url(),
+            reverse('tracker:run_update', args=[self.bob_run.pk]),
+            reverse('tracker:run_delete', args=[self.bob_run.pk]),
+        ]:
+            with self.subTest(address=address):
+                self.assertEqual(self.client.get(address).status_code, 404)
+
+    def test_the_dataset_page_only_lists_your_own_runs(self):
+        self.client.force_login(self.alice)
+
+        response = self.client.get(self.dataset.get_absolute_url())
+
+        self.assertEqual(list(response.context['runs']), [self.alice_run])
+        self.assertContains(response, 'alice-run')
+        self.assertNotContains(response, 'bob-run')
+
+    def test_the_dataset_page_is_public_but_asks_visitors_to_log_in_for_runs(self):
+        response = self.client.get(self.dataset.get_absolute_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.dataset.name)
+        self.assertEqual(list(response.context['runs']), [])
+        self.assertNotContains(response, 'alice-run')
+        self.assertContains(
+            response, f'{reverse("accounts:login")}?next={self.dataset.get_absolute_url()}'
+        )
+
+    def test_the_home_count_only_includes_your_own_runs(self):
+        make_run(self.alice_project, name='alice-second')
+        self.client.force_login(self.alice)
+
+        response = self.client.get(reverse('tracker:home'))
+
+        self.assertEqual(response.context['run_count'], 2)
+
+    def test_the_public_pages_stay_public(self):
+        for address in [
+            reverse('tracker:home'),
+            reverse('tracker:about'),
+            reverse('tracker:dataset_list'),
+            reverse('tracker:health'),
+        ]:
+            with self.subTest(address=address):
+                self.assertEqual(self.client.get(address).status_code, 200)

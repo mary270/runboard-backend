@@ -24,6 +24,10 @@
             {% if mark_best and forloop.first %}
               <span class="ml-2 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">Best</span>
             {% endif %}
+            {# run.tags.all reads the prefetched tags, so it costs no query per row. #}
+            {% for tag in run.tags.all %}
+              <span class="ml-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{ tag.name }}</span>
+            {% endfor %}
           </td>
           {% if show_project %}<td class="px-3 py-2">{{ run.project.name }}</td>{% endif %}
           <td class="px-3 py-2">{{ run.ml_model.name }}</td>

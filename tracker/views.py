@@ -69,7 +69,7 @@ class OwnRunsMixin:
     """Only let a user reach their own runs. Someone else's run is a 404."""
 
     def get_queryset(self):
-        return Run.objects.for_user(self.request.user)
+        return Run.objects.for_user(self.request.user).with_related()
 
 
 class HomeView(NavSectionMixin, TemplateView):
@@ -133,7 +133,9 @@ class DatasetDetailView(NavSectionMixin, DetailView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         # for_user() already returns no runs for a visitor who is not logged in.
-        context['runs'] = Run.objects.for_user(self.request.user).on_dataset(self.object)
+        context['runs'] = (
+            Run.objects.for_user(self.request.user).on_dataset(self.object).with_related()
+        )
         return context
 
 
@@ -142,16 +144,24 @@ class ProjectListView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, Lis
     context_object_name = 'projects'
     nav_section = 'projects'
 
+    def get_queryset(self):
+        # Each card shows the dataset name and the owner, so both come in the same query.
+        return super().get_queryset().select_related('dataset', 'owner')
+
 
 class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, DetailView):
     model = Project
     context_object_name = 'project'
     nav_section = 'projects'
 
+    def get_queryset(self):
+        return super().get_queryset().select_related('dataset', 'owner')
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        # runs is the related_name on Run.project, so this is the project's own runs.
-        context['runs'] = self.object.runs.all()
+        # runs is the related_name on Run.project, so this is the project's own runs. A
+        # related manager is a RunManager too, so with_related() works on it.
+        context['runs'] = self.object.runs.with_related()
         return context
 
 

@@ -40,6 +40,19 @@ class RunQuerySet(models.QuerySet):
         """Runs whose project was trained on this dataset."""
         return self.filter(project__dataset=dataset)
 
+    def with_related(self):
+        """Load what a table of runs shows, in a fixed number of queries.
+
+        Without this, each row costs extra queries: one for its project, one for its model,
+        one for its tags. That is the N+1 problem: 1 query for the list, then N more.
+
+        - select_related() follows foreign keys with a JOIN, in the same query. It works
+          for "one" relations: a run has one project, the project has one dataset.
+        - prefetch_related() runs one more query for a "many" relation, and Python joins
+          the results. A run has many tags, so a JOIN would repeat each run once per tag.
+        """
+        return self.select_related('project__dataset', 'ml_model').prefetch_related('tags')
+
 
 class RunManager(models.Manager.from_queryset(RunQuerySet)):
     """The manager for Run.objects.

@@ -190,9 +190,14 @@ class Project(TimeStampedModel):
         update() on a filter, so it is harmless if the project no longer exists, and it does
         not change the project's updated_at.
         """
-        runs = Run.objects.filter(project_id=project_id)
-        best = runs.order_by('-accuracy').values_list('accuracy', flat=True).first()
-        cls.objects.filter(pk=project_id).update(run_count=runs.count(), best_accuracy=best)
+        # aggregate() asks the database for both numbers in one query, and returns a
+        # dictionary: {'count': 3, 'best': 97.5}. Max() of no rows is None.
+        summary = Run.objects.filter(project_id=project_id).aggregate(
+            count=models.Count('pk'), best=models.Max('accuracy')
+        )
+        cls.objects.filter(pk=project_id).update(
+            run_count=summary['count'], best_accuracy=summary['best']
+        )
 
 
 class Tag(models.Model):

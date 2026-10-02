@@ -59,17 +59,6 @@ QUICK_LEARNING_RATES = LEARNING_RATES[1:]
 QUICK_MAX_EPOCHS = 30
 
 
-def find_or_create(model, defaults=None, **lookup):
-    """Return (object, created).
-
-    Written out with filter() here. Django's get_or_create() does the same in one call.
-    """
-    existing = model.objects.filter(**lookup).first()
-    if existing is not None:
-        return existing, False
-    return model.objects.create(**lookup, **(defaults or {})), True
-
-
 class Command(BaseCommand):
     help = 'Train neural networks on real datasets and save each result as a Run.'
 
@@ -132,9 +121,14 @@ class Command(BaseCommand):
             # Creating an ImageDataset creates its Dataset row as well.
             model = ImageDataset
             defaults['image_width'], defaults['image_height'] = spec['image_size']
-        dataset, _ = find_or_create(model, slug=spec['slug'], defaults=defaults)
-        project, _ = find_or_create(
-            Project, owner=owner, name=spec['project_name'], defaults={'dataset': dataset}
+        # update_or_create() looks the row up by the keyword arguments. If it exists, the
+        # `defaults` are written to it. If not, it is created with both. The facts about a
+        # dataset come from this code and the real data, so the database follows them.
+        dataset, _ = model.objects.update_or_create(slug=spec['slug'], defaults=defaults)
+        # get_or_create() only uses `defaults` when it creates the row. An existing project
+        # belongs to the user, so it is left as it is.
+        project, _ = Project.objects.get_or_create(
+            owner=owner, name=spec['project_name'], defaults={'dataset': dataset}
         )
 
         # Split once, so every run on this dataset is judged on the same test data.
@@ -149,19 +143,22 @@ class Command(BaseCommand):
             self.style.MIGRATE_HEADING(f'{dataset.name} ({len(y_train)} train, {len(y_test)} test)')
         )
 
-        created = skipped = 0
+        # One query for every existing name, instead of one exists() query per run.
+        existing_names = set(project.runs.values_list('name', flat=True))
+        new_runs, run_tags = [], []
+        skipped = 0
         for (network_name, layers), optimizer, learning_rate in configurations:
             # Quick runs use a lower epoch limit, so they get their own names and never
             # stand in for a full run.
             run_name = f'{slugify(network_name)}-{optimizer}-lr{learning_rate}'
             if quick:
                 run_name += '-quick'
-            if Run.objects.filter(project=project, name=run_name).exists():
+            if run_name in existing_names:
                 skipped += 1
                 continue
 
-            network, _ = find_or_create(
-                MLModel, name=network_name, defaults={'hidden_layers': layers}
+            network, _ = MLModel.objects.get_or_create(
+                name=network_name, defaults={'hidden_layers': layers}
             )
             classifier = MLPClassifier(
                 hidden_layer_sizes=network.layer_sizes,
@@ -176,7 +173,8 @@ class Command(BaseCommand):
                 warnings.simplefilter('ignore', ConvergenceWarning)
                 classifier.fit(x_train, y_train)
 
-            run = Run.objects.create(
+            # Run(...) builds the object in Python only. Nothing is saved yet.
+            run = Run(
                 project=project,
                 ml_model=network,
                 name=run_name,
@@ -191,17 +189,40 @@ class Command(BaseCommand):
                 loss=float(round(classifier.loss_, 4)),
                 notes=f'Trained with scikit-learn MLPClassifier, seed {RANDOM_STATE}.',
             )
+            # bulk_create() below skips save(), so the checks that save() runs are run here.
+            run.full_clean()
             layer_count = len(network.layer_sizes)
             tag_names = [
                 Optimizer(optimizer).label,
                 f'{layer_count} hidden layer{"s" if layer_count > 1 else ""}',
             ]
-            run.tags.add(*(find_or_create(Tag, name=name)[0] for name in tag_names))
-
-            created += 1
+            new_runs.append(run)
+            run_tags.append([Tag.objects.get_or_create(name=name)[0] for name in tag_names])
             self.stdout.write(
                 f'  {run.name}: {run.accuracy_percent} accuracy, '
                 f'loss {run.loss}, {run.epochs} epochs'
             )
 
-        return created, skipped
+        self.save_runs(project, new_runs, run_tags)
+        return len(new_runs), skipped
+
+    def save_runs(self, project, runs, run_tags):
+        """Insert all the new runs, and their tags, in a few queries.
+
+        bulk_create() is one INSERT for the whole list, instead of one per run. It skips
+        save() and sends no signals, so: the runs were validated with full_clean() before,
+        the tags are added through the many-to-many table in one more bulk_create(), and
+        the project's summary is refreshed by hand.
+        """
+        if not runs:
+            return
+        # On SQLite and PostgreSQL, bulk_create() sets the new ids on the objects, which the
+        # tags need.
+        Run.objects.bulk_create(runs)
+        RunTag = Run.tags.through
+        RunTag.objects.bulk_create(
+            RunTag(run_id=run.pk, tag_id=tag.pk)
+            for run, tags in zip(runs, run_tags, strict=True)
+            for tag in tags
+        )
+        Project.refresh_summary(project.pk)

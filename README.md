@@ -74,6 +74,7 @@ The defaults work for local development with no extra setup. To override them, c
 | `python manage.py migrate` | Applies migrations to the database |
 | `python manage.py createsuperuser` | Creates an admin account |
 | `python manage.py train_runs --username <name>` | Trains real networks and saves each result as a run. Add `--quick` for a fast try-out |
+| `python manage.py refresh_summaries` | Recalculates every project's run count and best accuracy, and fixes the wrong ones |
 | `python manage.py sqlmigrate tracker 0001` | Prints the SQL a migration will run |
 | `python manage.py test` | Runs the tests |
 | `python manage.py check` | Checks the project for configuration problems |
@@ -190,6 +191,12 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Choice fields that look rows up by name (`to_field_name`) | `RunApiForm` in `tracker/forms.py` |
 | Showing a secret once: rendering from the POST, and `never_cache` | `ApiKeyCreateView` in `accounts/views.py` |
 | `LiveServerTestCase`: a test against a real running server | `PostRunScriptLiveServerTests` in `tracker/tests.py` |
+| `get_or_create()` and `update_or_create()` | `tracker/management/commands/train_runs.py` |
+| `bulk_create()`, including the rows of a many-to-many table, and what it skips | `save_runs()` in `train_runs.py` |
+| `bulk_update()` with `annotate()`, `Count()`, and `Max()` | `tracker/management/commands/refresh_summaries.py` |
+| `aggregate()`: two numbers in one query | `Project.refresh_summary()` in `tracker/models.py` |
+| `select_related()` and `prefetch_related()` against the N+1 problem | `RunQuerySet.with_related()` in `tracker/managers.py`, and the views |
+| Testing the number of queries (`assertNumQueries`, `CaptureQueriesContext`) | `WithRelatedTests`, `PageQueryCountTests` in `tracker/tests.py` |
 
 ### Pages so far
 
@@ -366,7 +373,7 @@ The `pre_save` receiver is needed because by `post_save` the old project is no l
 
 **`save()` or a signal?** I override `save()` when the logic is about that model itself (its slug, its validation). I use a signal when the reaction belongs to another model, so `Run` doesn't have to know that `Project` keeps a summary. The cost of signals is that they are hidden: reading `Run` doesn't tell you that saving one touches `Project`. Tests and comments have to cover that.
 
-**What signals don't cover.** `bulk_create()` and `QuerySet.update()` send no signals, so the summary can go stale after them. A test shows it, and `Project.refresh_summary()` is the fix to call by hand afterwards. Deleting through a queryset (`Run.objects.filter(...).delete()`) does send `post_delete`.
+**What signals don't cover.** `bulk_create()` and `QuerySet.update()` send no signals, so the summary can go stale after them. A test shows it, and `Project.refresh_summary()` is the fix to call by hand afterwards (for one project), or `python manage.py refresh_summaries` (for all of them). Deleting through a queryset (`Run.objects.filter(...).delete()`) does send `post_delete`.
 
 ### Managers
 
@@ -471,6 +478,42 @@ python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden
 
 The project has to be one of yours, and the model (`MLP 64` for `--hidden 64`) has to exist already. If RunBoard refuses the run, the script prints its errors. A `LiveServerTestCase` runs the script against a real server in the tests.
 
+### Advanced queries
+
+**The N+1 problem.** A page that lists runs makes 1 query for the list. Then, for each row, `{{ run.project.name }}` and `{{ run.ml_model.name }}` each make one more query, because Django loads a related row only when it is used. With 10 rows, that is 1 + 20 queries, and it grows with every row. I measured my real pages before and after this change:
+
+| Page | Queries before | Queries after |
+|---|---|---|
+| Runs (`/runs/`, 10 rows) | 23 | 4 |
+| A dataset (`/datasets/digits/`) | 31 | 4 |
+| A project (14 runs) | 19 | 4 |
+| Projects (3 cards) | 7 | 1 |
+| A run | 6 | 3 |
+
+The pages also show each run's tags now, which would have added another query per row.
+
+- **`select_related()`** follows a foreign key with a SQL `JOIN`, so the related row comes in the same query. It is for "one" relations: a run has one project, a project has one dataset and one owner.
+- **`prefetch_related()`** runs one extra query for a "many" relation, and Python matches the results to the rows. A run has many tags, and a `JOIN` would repeat each run once per tag.
+- `Run.objects.with_related()` (on the custom QuerySet from the managers PR) does both, so every runs table calls it: the runs page, a project, and a dataset. The tests check that a page makes the same number of queries with 2 rows as with 8.
+
+**Writing many rows.** `train_runs` creates 12 runs per dataset. It used to call `create()` for each, which is an `INSERT` each, plus the signal queries. Now it builds the `Run` objects in Python and saves them with one **`bulk_create()`**. `bulk_create()` is fast because it skips `save()`, so three things are done by hand:
+
+1. `full_clean()` on each run first, because `Run.save()` isn't called
+2. the tags with a second `bulk_create()`, on the many-to-many table (`Run.tags.through`)
+3. `Project.refresh_summary()`, because no signals are sent
+
+**`bulk_update()`** is the same idea for changes. `python manage.py refresh_summaries` gets every project with its real run count and best accuracy in one query, using **`annotate()`** with `Count('runs')` and `Max('runs__accuracy')`. Then it saves only the wrong ones with one `bulk_update()`. **`aggregate()`** is the one-result version: `Project.refresh_summary()` now gets both numbers for one project in a single query.
+
+**Get, create, or update.**
+
+| Method | If the row exists | If it doesn't |
+|---|---|---|
+| `create()` | Fails if a unique field clashes | Creates it |
+| `get_or_create(lookup, defaults=...)` | Returns it, unchanged | Creates it with the lookup and `defaults` |
+| `update_or_create(lookup, defaults=...)` | Writes `defaults` to it | Creates it with the lookup and `defaults` |
+
+`train_runs` uses `update_or_create()` for the datasets: their facts (number of samples, the task) come from the code and the real data, so running the command puts them back if they were changed. It uses `get_or_create()` for projects, models, and tags, which belong to the user or are shared, so it never changes an existing one. Before this PR, the command had its own `find_or_create()` written with `filter().first()`. Both built-in methods also return `created`, `True` or `False`.
+
 ## The database
 
 ```
@@ -526,7 +569,7 @@ Some things I noticed while looking at the results, so they are not a surprise:
 - The random seed is fixed, so running the command again on a fresh database gives the same numbers. Running it again on the same database skips the runs that already exist.
 - `--quick` trains only 4 runs with a 30-epoch limit. Their names end in `-quick`, so they never stand in for a full run.
 
-The command uses a small `find_or_create()` helper written with `filter().first()`, to look for an object and create it only if it is missing. Django has a built-in `get_or_create()` that does this in one call.
+The command uses `update_or_create()` for the datasets, `get_or_create()` for projects, models, and tags, and saves each dataset's new runs with one `bulk_create()` (see "Advanced queries").
 
 ## Linting and CI
 

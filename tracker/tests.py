@@ -3104,3 +3104,219 @@ class PostRunScriptLiveServerTests(LiveServerTestCase):
         status, answer = self.script.post_run(self.url, self.raw_key, api_run_values(epochs=0))
         self.assertEqual(status, 400)
         self.assertIn('epochs', answer['errors'])
+
+
+def make_tagged_runs(project, count, start=0):
+    tag, _ = Tag.objects.get_or_create(name='Adam')
+    for number in range(start, start + count):
+        make_run(project, name=f'run-{number:02d}', accuracy=80 + number % 20).tags.add(tag)
+
+
+class WithRelatedTests(TestCase):
+    def setUp(self):
+        self.project = make_project()
+        make_tagged_runs(self.project, 3)
+
+    def test_everything_a_row_shows_is_loaded_up_front(self):
+        runs = list(Run.objects.with_related())
+
+        with self.assertNumQueries(0):
+            shown = [
+                (run.project.name, run.project.dataset.name, run.ml_model.name)
+                + tuple(tag.name for tag in run.tags.all())
+                for run in runs
+            ]
+
+        self.assertEqual(shown[0][1:], ('Handwritten digits', 'MLP 32', 'Adam'))
+
+    def test_it_is_two_queries_however_many_runs(self):
+        # One query with the JOINs for project, dataset and model, and one for the tags.
+        with self.assertNumQueries(2):
+            list(Run.objects.with_related())
+
+        make_tagged_runs(self.project, 10, start=3)
+        with self.assertNumQueries(2):
+            list(Run.objects.with_related())
+
+    def test_without_it_every_row_costs_more_queries(self):
+        runs = list(Run.objects.all())
+
+        with CaptureQueriesContext(connection) as queries:
+            shown = [(run.project.name, run.ml_model.name) for run in runs]
+
+        # One query for each run's project and one for its model.
+        self.assertEqual(len(shown), 3)
+        self.assertEqual(len(queries), 2 * len(runs))
+
+    def test_select_related_is_a_join_and_prefetch_related_is_a_second_query(self):
+        with CaptureQueriesContext(connection) as queries:
+            list(Run.objects.with_related())
+
+        first, second = (q['sql'] for q in queries.captured_queries)
+        self.assertIn('JOIN "tracker_project"', first)
+        self.assertIn('JOIN "tracker_mlmodel"', first)
+        self.assertIn('tracker_run_tags', second)
+
+    def test_it_chains_with_the_other_methods(self):
+        self.assertEqual(
+            Run.objects.for_user(self.project.owner).top().with_related().count(),
+            Run.objects.for_user(self.project.owner).top().count(),
+        )
+
+
+class PageQueryCountTests(LoggedInTestCase):
+    """A page's number of queries should not grow with the number of rows it shows."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = make_project(owner=self.owner)
+        make_tagged_runs(self.project, 2)
+
+    def queries_for(self, url):
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        return len(queries)
+
+    def assert_constant(self, url, add_rows):
+        before = self.queries_for(url)
+        add_rows()
+        self.assertEqual(self.queries_for(url), before)
+
+    def test_the_runs_page(self):
+        self.assert_constant(
+            reverse('tracker:run_list'), lambda: make_tagged_runs(self.project, 6, start=2)
+        )
+
+    def test_a_project_page(self):
+        self.assert_constant(
+            reverse('tracker:project_detail', args=[self.project.pk]),
+            lambda: make_tagged_runs(self.project, 6, start=2),
+        )
+
+    def test_a_dataset_page(self):
+        self.assert_constant(
+            reverse('tracker:dataset_detail', args=[self.project.dataset.slug]),
+            lambda: make_tagged_runs(self.project, 6, start=2),
+        )
+
+    def test_the_projects_page(self):
+        def add_projects():
+            for number in range(4):
+                make_project(owner=self.owner, dataset=self.project.dataset, name=f'P{number}')
+
+        self.assert_constant(reverse('tracker:project_list'), add_projects)
+
+    def test_the_runs_table_shows_the_tags(self):
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertContains(response, '>Adam</span>', count=2)
+
+
+class RefreshSummaryAggregateTests(TestCase):
+    def test_refresh_summary_is_one_aggregate_query_and_one_update(self):
+        project = make_project()
+        make_run(project, name='a', accuracy=91.0)
+        make_run(project, name='b', accuracy=96.0)
+
+        with CaptureQueriesContext(connection) as queries:
+            Project.refresh_summary(project.pk)
+
+        sql = [q['sql'] for q in queries.captured_queries]
+        self.assertEqual(len(sql), 2)
+        self.assertIn('COUNT(', sql[0])
+        self.assertIn('MAX(', sql[0])
+        self.assertTrue(sql[1].startswith('UPDATE'))
+        project.refresh_from_db()
+        self.assertEqual((project.run_count, project.best_accuracy), (2, 96.0))
+
+
+class RefreshSummariesCommandTests(TestCase):
+    def setUp(self):
+        self.project = make_project()
+        self.empty = make_project(owner=self.project.owner, dataset=self.project.dataset, name='E')
+        make_run(self.project, name='signalled', accuracy=90.0)
+
+    def run_command(self):
+        out = StringIO()
+        call_command('refresh_summaries', stdout=out)
+        return out.getvalue()
+
+    def test_it_fixes_a_summary_left_stale_by_bulk_create(self):
+        Run.objects.bulk_create([Run(**duplicate_run_values(self.project, 'bulk', accuracy=99.0))])
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.run_count, 1)
+
+        output = self.run_command()
+
+        self.assertIn('Checked 2 projects, fixed 1.', output)
+        self.project.refresh_from_db()
+        self.assertEqual((self.project.run_count, self.project.best_accuracy), (2, 99.0))
+        self.empty.refresh_from_db()
+        self.assertEqual((self.empty.run_count, self.empty.best_accuracy), (0, None))
+
+    def test_nothing_to_fix(self):
+        self.assertIn('Checked 2 projects, fixed 0.', self.run_command())
+
+    def test_all_the_stale_projects_are_saved_with_one_bulk_update(self):
+        Project.objects.update(run_count=50)
+
+        with patch.object(
+            Project.objects, 'bulk_update', wraps=Project.objects.bulk_update
+        ) as bulk_update:
+            self.run_command()
+
+        bulk_update.assert_called_once()
+        stale, fields = bulk_update.call_args.args
+        self.assertEqual(len(stale), 2)
+        self.assertEqual(fields, ['run_count', 'best_accuracy'])
+
+    def test_the_number_of_queries_does_not_grow_with_the_projects(self):
+        Project.objects.update(run_count=50)
+        with CaptureQueriesContext(connection) as few:
+            self.run_command()
+
+        for number in range(5):
+            make_project(owner=self.project.owner, dataset=self.project.dataset, name=f'P{number}')
+        Project.objects.update(run_count=50)
+        with CaptureQueriesContext(connection) as many:
+            self.run_command()
+
+        self.assertEqual(len(many), len(few))
+
+
+class TrainRunsBulkTests(TestCase):
+    """The training command saves its runs with bulk_create() (quick settings, real training)."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user(username='maryam')
+
+    def train(self):
+        call_command('train_runs', username='maryam', quick=True, stdout=StringIO())
+
+    def test_each_datasets_runs_are_inserted_with_one_bulk_create(self):
+        with patch.object(Run.objects, 'bulk_create', wraps=Run.objects.bulk_create) as bulk:
+            self.train()
+
+        self.assertEqual(bulk.call_count, 2)
+        self.assertEqual([len(call.args[0]) for call in bulk.call_args_list], [2, 2])
+
+    def test_the_summaries_are_right_although_bulk_create_sends_no_signals(self):
+        self.train()
+
+        for project in Project.objects.all():
+            with self.subTest(project=project.name):
+                runs = project.runs.all()
+                self.assertEqual(project.run_count, runs.count())
+                self.assertEqual(project.best_accuracy, max(run.accuracy for run in runs))
+
+    def test_update_or_create_puts_the_dataset_facts_back(self):
+        self.train()
+        Dataset.objects.filter(slug='digits').update(task='Edited by hand.', samples=1)
+
+        self.train()
+
+        digits = Dataset.objects.get(slug='digits')
+        self.assertEqual(digits.samples, 1797)
+        self.assertIn('Recognise which digit', digits.task)
+        self.assertEqual(Dataset.objects.count(), 2)

@@ -1,12 +1,12 @@
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY, get_user_model
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import Client, TestCase
 from django.urls import reverse
 
 from tracker.models import Dataset, MLModel, Optimizer, Project, Run
 
-from .models import User
+from .models import API_KEY_PREFIX, ApiKey, User, hash_api_key
 
 
 class CustomUserModelTests(TestCase):
@@ -490,3 +490,192 @@ class HeaderProfileLinkTests(TestCase):
 
         self.assertContains(response, f'href="{reverse("accounts:profile")}"')
         self.assertContains(response, 'Maryam R.')
+
+
+def bearer(raw_key):
+    return {'HTTP_AUTHORIZATION': f'Bearer {raw_key}'}
+
+
+class ApiKeyModelTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam')
+
+    def test_generate_returns_the_raw_key_and_stores_only_its_hash(self):
+        api_key, raw_key = ApiKey.generate(self.user, 'laptop')
+
+        self.assertTrue(raw_key.startswith(API_KEY_PREFIX))
+        self.assertGreater(len(raw_key), 40)
+        self.assertEqual(api_key.hashed_key, hash_api_key(raw_key))
+        self.assertNotIn(raw_key, [api_key.hashed_key, api_key.prefix, api_key.name])
+        self.assertEqual(api_key.prefix, raw_key[:10])
+
+    def test_every_key_is_different(self):
+        keys = {ApiKey.generate(self.user, f'key {n}')[1] for n in range(5)}
+
+        self.assertEqual(len(keys), 5)
+
+    def test_find_active_finds_the_key_from_the_raw_value(self):
+        api_key, raw_key = ApiKey.generate(self.user, 'laptop')
+
+        self.assertEqual(ApiKey.find_active(raw_key), api_key)
+        self.assertIsNone(ApiKey.find_active(raw_key + 'x'))
+        self.assertIsNone(ApiKey.find_active('not-a-key'))
+        self.assertIsNone(ApiKey.find_active(''))
+
+    def test_a_revoked_key_or_an_inactive_user_is_not_found(self):
+        api_key, raw_key = ApiKey.generate(self.user, 'laptop')
+        api_key.revoke()
+
+        self.assertFalse(api_key.is_active)
+        self.assertIsNone(ApiKey.find_active(raw_key))
+
+        other_key, other_raw = ApiKey.generate(self.user, 'desktop')
+        self.user.is_active = False
+        self.user.save()
+        self.assertIsNone(ApiKey.find_active(other_raw))
+
+    def test_str_shows_the_name_and_prefix_only(self):
+        api_key, raw_key = ApiKey.generate(self.user, 'laptop')
+
+        self.assertEqual(str(api_key), f'laptop ({raw_key[:10]}…)')
+
+
+class ApiKeyMiddlewareTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam')
+        self.api_key, self.raw_key = ApiKey.generate(self.user, 'laptop')
+
+    def test_it_comes_right_after_the_session_authentication(self):
+        middleware = settings.MIDDLEWARE
+        position = middleware.index('accounts.middleware.ApiKeyAuthenticationMiddleware')
+
+        self.assertEqual(
+            middleware[position - 1], 'django.contrib.auth.middleware.AuthenticationMiddleware'
+        )
+
+    def test_a_valid_key_logs_the_request_in_as_its_user(self):
+        # Any page works, not just the API: the profile page needs a logged-in user.
+        response = self.client.get(reverse('accounts:profile'), **bearer(self.raw_key))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['user'], self.user)
+        self.assertEqual(response.wsgi_request.api_key, self.api_key)
+
+    def test_it_records_when_the_key_was_last_used(self):
+        self.assertIsNone(self.api_key.last_used_at)
+
+        self.client.get(reverse('tracker:home'), **bearer(self.raw_key))
+
+        self.api_key.refresh_from_db()
+        self.assertIsNotNone(self.api_key.last_used_at)
+
+    def test_a_wrong_or_revoked_key_is_a_401_before_any_view_runs(self):
+        revoked, revoked_raw = ApiKey.generate(self.user, 'old')
+        revoked.revoke()
+        for raw_key in ['rb_wrong', revoked_raw, '']:
+            with self.subTest(raw_key=raw_key):
+                response = self.client.get(reverse('tracker:home'), **bearer(raw_key))
+
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response['WWW-Authenticate'], 'Bearer')
+                self.assertIn('error', response.json())
+
+    def test_without_a_key_the_session_is_used_as_before(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse('accounts:profile'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.wsgi_request.api_key)
+
+    def test_another_scheme_is_ignored(self):
+        response = self.client.get(reverse('tracker:home'), HTTP_AUTHORIZATION='Basic abc')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context['user'].is_authenticated)
+
+    def test_the_key_wins_over_a_session_of_another_user(self):
+        other = User.objects.create_user(username='other')
+        self.client.force_login(other)
+
+        response = self.client.get(reverse('accounts:profile'), **bearer(self.raw_key))
+
+        self.assertEqual(response.context['user'], self.user)
+
+    def test_the_scheme_is_not_case_sensitive(self):
+        response = self.client.get(
+            reverse('accounts:profile'), HTTP_AUTHORIZATION=f'bearer {self.raw_key}'
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+
+class ApiKeyPageTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+        self.client.force_login(self.user)
+
+    def test_creating_a_key_shows_it_once(self):
+        response = self.client.post(reverse('accounts:api_key_create'), {'name': 'laptop'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'accounts/api_key_created.html')
+        raw_key = response.context['raw_key']
+        self.assertContains(response, raw_key)
+        self.assertEqual(ApiKey.find_active(raw_key).user, self.user)
+        self.assertIn('no-cache', response['Cache-Control'])
+
+        profile = self.client.get(reverse('accounts:profile'))
+        self.assertContains(profile, 'laptop')
+        self.assertContains(profile, raw_key[:10])
+        self.assertNotContains(profile, raw_key)
+
+    def test_a_key_needs_a_name(self):
+        response = self.client.post(reverse('accounts:api_key_create'), {'name': ''})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'accounts/api_key_form.html')
+        self.assertFalse(ApiKey.objects.exists())
+
+    def test_revoking_a_key(self):
+        api_key, raw_key = ApiKey.generate(self.user, 'laptop')
+
+        response = self.client.post(
+            reverse('accounts:api_key_revoke', args=[api_key.pk]), follow=True
+        )
+
+        self.assertRedirects(response, reverse('accounts:profile'))
+        self.assertContains(response, 'The key &quot;laptop&quot; was revoked.')
+        self.assertIsNone(ApiKey.find_active(raw_key))
+
+    def test_revoking_needs_a_post(self):
+        api_key, _ = ApiKey.generate(self.user, 'laptop')
+
+        response = self.client.get(reverse('accounts:api_key_revoke', args=[api_key.pk]))
+
+        self.assertEqual(response.status_code, 405)
+
+    def test_someone_elses_key_is_a_404(self):
+        other = User.objects.create_user(username='other')
+        api_key, raw_key = ApiKey.generate(other, 'theirs')
+
+        response = self.client.post(reverse('accounts:api_key_revoke', args=[api_key.pk]))
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIsNotNone(ApiKey.find_active(raw_key))
+
+    def test_the_pages_need_login(self):
+        anonymous = Client()
+
+        response = anonymous.post(reverse('accounts:api_key_create'), {'name': 'x'})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ApiKey.objects.exists())
+
+    def test_the_admin_can_list_keys_but_not_add_them(self):
+        admin = User.objects.create_superuser(username='admin', password='a-strong-passphrase')
+        self.client.force_login(admin)
+        ApiKey.generate(self.user, 'laptop')
+
+        self.assertContains(self.client.get(reverse('admin:accounts_apikey_changelist')), 'laptop')
+        self.assertEqual(self.client.get(reverse('admin:accounts_apikey_add')).status_code, 403)

@@ -1,10 +1,12 @@
-import importlib
+import importlib.util
+import json
 import re
 from datetime import timedelta
 from io import StringIO
 from unittest.mock import patch
 
 from django import forms
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.models import AnonymousUser
@@ -21,9 +23,18 @@ from django.db.models.signals import post_delete, post_save, pre_save
 from django.http import HttpResponse
 from django.template import Context, Template, TemplateSyntaxError
 from django.template.loader import render_to_string
-from django.test import Client, RequestFactory, SimpleTestCase, TestCase, TransactionTestCase
+from django.test import (
+    Client,
+    LiveServerTestCase,
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+)
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
+
+from accounts.models import ApiKey
 
 from . import signals, views
 from .comparison import compare_runs
@@ -2875,3 +2886,221 @@ class ErrorPageTests(LoggedInTestCase):
         html = render_to_string('500.html')
 
         self.assertIn('Something went wrong', html)
+
+
+def load_post_run_script():
+    """Import scripts/post_run.py, which is a standalone script, not part of an app."""
+    path = settings.BASE_DIR / 'scripts' / 'post_run.py'
+    spec = importlib.util.spec_from_file_location('post_run', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def api_run_values(**overrides):
+    values = {
+        'project': 'Digits baseline',
+        'ml_model': 'MLP 32',
+        'name': 'from-a-script',
+        'optimizer': 'adam',
+        'learning_rate': 0.005,
+        'batch_size': 32,
+        'epochs': 40,
+        'accuracy': 97.25,
+        'loss': 0.03,
+    }
+    values.update(overrides)
+    return values
+
+
+class RunsApiTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='maryam')
+        self.project = make_project(owner=self.owner)
+        make_run(self.project, name='existing', accuracy=95.0)
+        MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')
+        self.api_key, self.raw_key = ApiKey.generate(self.owner, 'script')
+        self.url = reverse('tracker:api_runs')
+
+    def post(self, values, **extra):
+        headers = {'HTTP_AUTHORIZATION': f'Bearer {self.raw_key}', **extra}
+        return self.client.post(
+            self.url, json.dumps(values), content_type='application/json', **headers
+        )
+
+    def test_get_lists_the_key_owners_runs(self):
+        stranger = User.objects.create_user(username='stranger')
+        make_run(make_project(owner=stranger, dataset=self.project.dataset), name='theirs')
+
+        response = self.client.get(self.url, HTTP_AUTHORIZATION=f'Bearer {self.raw_key}')
+
+        self.assertEqual(response.status_code, 200)
+        runs = response.json()['runs']
+        self.assertEqual([run['name'] for run in runs], ['existing'])
+        self.assertEqual(runs[0]['project'], 'Digits baseline')
+        self.assertTrue(runs[0]['url'].startswith('http://testserver/runs/'))
+
+    def test_post_adds_a_run_and_answers_201(self):
+        response = self.post(api_run_values(tags=[]))
+
+        self.assertEqual(response.status_code, 201, response.content)
+        run = Run.objects.get(name='from-a-script')
+        self.assertEqual(response.json()['id'], run.pk)
+        self.assertEqual(response['Location'], run.get_absolute_url())
+        self.assertEqual(run.project, self.project)
+        self.assertEqual(run.ml_model.name, 'MLP 32')
+
+    def test_a_new_run_updates_the_project_summary_through_the_signals(self):
+        self.post(api_run_values(accuracy=99.1))
+
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.run_count, 2)
+        self.assertEqual(self.project.best_accuracy, 99.1)
+
+    def test_tags_are_given_by_name(self):
+        Tag.objects.create(name='Adam')
+
+        response = self.post(api_run_values(tags=['Adam']))
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['tags'], ['Adam'])
+
+    def test_the_model_rules_apply_and_come_back_as_field_errors(self):
+        response = self.post(api_run_values(batch_size=5000, learning_rate=2, ml_model='MLP 999'))
+
+        self.assertEqual(response.status_code, 400)
+        errors = response.json()['errors']
+        self.assertLessEqual({'ml_model', 'learning_rate'}, set(errors))
+        self.assertFalse(Run.objects.filter(name='from-a-script').exists())
+
+    def test_the_batch_size_rule_from_the_model_is_checked(self):
+        response = self.post(api_run_values(batch_size=5000))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('batch_size', response.json()['errors'])
+
+    def test_someone_elses_project_is_not_a_valid_choice(self):
+        stranger = User.objects.create_user(username='stranger')
+        make_project(owner=stranger, dataset=self.project.dataset, name='Their project')
+
+        response = self.post(api_run_values(project='Their project'))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('project', response.json()['errors'])
+
+    def test_a_body_that_is_not_a_json_object_is_a_400(self):
+        for body in ['not json', '[1, 2]']:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    self.url,
+                    body,
+                    content_type='application/json',
+                    HTTP_AUTHORIZATION=f'Bearer {self.raw_key}',
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('error', response.json())
+
+    def test_a_logged_in_browser_session_is_not_enough(self):
+        self.client.force_login(self.owner)
+
+        response = self.client.post(
+            self.url, json.dumps(api_run_values()), content_type='application/json'
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(Run.objects.filter(name='from-a-script').exists())
+
+    def test_a_key_works_without_a_csrf_token(self):
+        strict = Client(enforce_csrf_checks=True)
+
+        response = strict.post(
+            self.url,
+            json.dumps(api_run_values()),
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {self.raw_key}',
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+    def test_other_methods_are_refused(self):
+        response = self.client.delete(self.url, HTTP_AUTHORIZATION=f'Bearer {self.raw_key}')
+
+        self.assertEqual(response.status_code, 405)
+
+    def test_the_get_list_is_a_fixed_number_of_queries(self):
+        for number in range(5):
+            make_run(self.project, name=f'run-{number}')
+
+        # The key lookup, last_used_at, the runs with their project, dataset and model,
+        # and the tags in one go.
+        with self.assertNumQueries(4):
+            self.client.get(self.url, HTTP_AUTHORIZATION=f'Bearer {self.raw_key}')
+
+
+class PostRunScriptTests(SimpleTestCase):
+    def setUp(self):
+        self.script = load_post_run_script()
+
+    def test_the_model_name_matches_runboards_names(self):
+        self.assertEqual(self.script.model_name('64'), 'MLP 64')
+        self.assertEqual(self.script.model_name('128, 64'), 'MLP 128-64')
+
+    def test_the_payload_has_every_field_the_api_needs(self):
+        args = self.script.parse_args(
+            ['--project', 'Digits baseline', '--dataset', 'digits', '--hidden', '128,64']
+        )
+
+        payload = self.script.build_payload(args, {'epochs': 9, 'accuracy': 97.1, 'loss': 0.1})
+
+        self.assertEqual(payload['name'], 'mlp-128-64-adam-lr0.001-api')
+        self.assertEqual(payload['ml_model'], 'MLP 128-64')
+        self.assertEqual(payload['accuracy'], 97.1)
+        self.assertEqual(set(api_run_values()) - set(payload), set())
+
+    def test_training_returns_plain_python_numbers(self):
+        result = self.script.train('digits', '32', 'adam', 0.01, max_epochs=3)
+
+        self.assertEqual(result['epochs'], 3)
+        self.assertIs(type(result['accuracy']), float)
+        self.assertIs(type(result['loss']), float)
+
+    def test_without_a_key_it_stops_before_training(self):
+        with (
+            patch.dict('os.environ', {}, clear=True),
+            patch.object(self.script, 'train') as train,
+            patch('sys.stderr', new_callable=StringIO) as stderr,
+        ):
+            code = self.script.main(['--project', 'P', '--dataset', 'digits'])
+
+        self.assertEqual(code, 2)
+        self.assertIn('RUNBOARD_API_KEY', stderr.getvalue())
+        train.assert_not_called()
+
+
+class PostRunScriptLiveServerTests(LiveServerTestCase):
+    """The script against a real running server, over real HTTP, through the middleware."""
+
+    def setUp(self):
+        owner = User.objects.create_user(username='maryam')
+        self.project = make_project(owner=owner)
+        MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')
+        _, self.raw_key = ApiKey.generate(owner, 'script')
+        self.script = load_post_run_script()
+        self.url = self.live_server_url + reverse('tracker:api_runs')
+
+    def test_the_script_saves_a_run(self):
+        status, answer = self.script.post_run(self.url, self.raw_key, api_run_values())
+
+        self.assertEqual(status, 201, answer)
+        self.assertTrue(Run.objects.filter(project=self.project, name='from-a-script').exists())
+
+    def test_the_script_gets_the_errors_back(self):
+        status, answer = self.script.post_run(self.url, 'rb_wrong', api_run_values())
+
+        self.assertEqual(status, 401)
+        self.assertIn('error', answer)
+
+        status, answer = self.script.post_run(self.url, self.raw_key, api_run_values(epochs=0))
+        self.assertEqual(status, 400)
+        self.assertIn('epochs', answer['errors'])

@@ -1,0 +1,54 @@
+"""Custom middleware.
+
+Middleware is code that every request passes through on its way to the view, and every
+response passes through on its way back. The classes in settings.MIDDLEWARE wrap each
+other like layers: the first one listed sees the request first and the response last.
+
+A middleware class gets the next layer (`get_response`) once, when the server starts,
+and is then called once per request.
+"""
+
+from django.http import JsonResponse
+from django.utils import timezone
+
+from .models import ApiKey
+
+
+def unauthorized(message):
+    """A 401 answer. WWW-Authenticate tells the client which kind of credentials to send."""
+    return JsonResponse({'error': message}, status=401, headers={'WWW-Authenticate': 'Bearer'})
+
+
+class ApiKeyAuthenticationMiddleware:
+    """Log a request in with an API key: "Authorization: Bearer rb_...".
+
+    Scripts can't fill in a login form or keep a session cookie, so they send a key with
+    every request instead. This must come after Django's AuthenticationMiddleware, which
+    sets request.user from the session first. When there is a key, its user replaces it.
+
+    - No Authorization header, or another scheme: nothing changes. Browsers keep using
+      the session.
+    - A valid key: request.user is the key's user, and request.api_key is the key.
+    - A wrong or revoked key: a 401 straight away. The view is never called, and the
+      request does not fall back to a session.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        # Code before get_response() runs on the way in.
+        request.api_key = None
+        scheme, _, raw_key = request.headers.get('Authorization', '').partition(' ')
+        if scheme.lower() == 'bearer':
+            api_key = ApiKey.find_active(raw_key.strip())
+            if api_key is None:
+                return unauthorized('The API key is not valid, or it has been revoked.')
+            # update() on a filter writes one column without loading or saving the row.
+            ApiKey.objects.filter(pk=api_key.pk).update(last_used_at=timezone.now())
+            request.user = api_key.user
+            request.api_key = api_key
+
+        response = self.get_response(request)
+        # Code after get_response() runs on the way out. Nothing is needed here.
+        return response

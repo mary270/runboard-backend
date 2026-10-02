@@ -1,0 +1,24 @@
+{% extends 'base.html' %}
+
+{% block title %}New API key | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <h1 class="text-xl font-semibold sm:text-2xl">Your new API key</h1>
+  <p class="mt-2 max-w-prose text-slate-600 dark:text-slate-400">
+    Copy it now. Only a hash of it is saved, so <strong>it will not be shown again</strong>.
+    If you lose it, revoke it and create a new one.
+  </p>
+
+  <div class="mt-6 max-w-2xl rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950/40">
+    <p class="text-xs text-slate-500 dark:text-slate-400">{{ api_key.name }}</p>
+    <code class="mt-1 block break-all text-sm font-semibold" data-api-key>{{ raw_key }}</code>
+  </div>
+
+  <h2 class="mt-8 font-semibold">Use it from a script</h2>
+  <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">In a Windows command prompt, from the project folder:</p>
+  <pre class="mt-2 max-w-2xl overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-slate-100">set RUNBOARD_API_KEY={{ raw_key }}
+python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden 64 --optimizer adam --lr 0.005</pre>
+
+  <a href="{% url 'accounts:profile' %}"
+     class="mt-6 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">I have copied it</a>
+{% endblock %}

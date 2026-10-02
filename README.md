@@ -2,7 +2,28 @@
 
 The Django backend for [RunBoard](https://github.com/mary270/runboard), my ML experiment tracker. It stores training runs in a real database, with user accounts, instead of in the browser.
 
-> This README is a skeleton. Each section is filled in by the PR that builds the related feature, and completed in the final docs PR.
+## What it does
+
+- **Real results only.** Every run comes from a real scikit-learn neural network trained on a real dataset (breast cancer diagnosis and handwritten digits), measured on test data it never saw.
+- **Accounts.** Sign up, log in, edit a profile. Each user only sees their own projects and runs.
+- **Projects and runs.** Group runs by dataset, add, edit, and delete runs, filter them, see the top runs, and compare two runs side by side.
+- **Background training.** Choose a network and train it in the background with Celery. The job page shows the progress, and the result is saved as a run.
+- **An API for scripts.** Create an API key on your profile, and a training script on another computer can send its results (`scripts/post_run.py`).
+- **Built to learn Django.** Each feature was built in its own small PR, one Django topic at a time (see [How it was built](#how-it-was-built)).
+
+## Contents
+
+- [Why a backend](#why-a-backend)
+- [Tech stack](#tech-stack)
+- [Getting started](#getting-started)
+- [Project structure](#project-structure)
+- [How it was built](#how-it-was-built): the PRs, and where each topic of the assignment is
+- [Django concepts used](#django-concepts-used): every concept, and the files that show it
+- [The database](#the-database)
+- [The real data](#the-real-data)
+- [Tests](#tests)
+- [Linting and CI](#linting-and-ci)
+- [What I would change for production](#what-i-would-change-for-production)
 
 ## Why a backend
 
@@ -17,6 +38,8 @@ The React version of RunBoard keeps everything in the browser's localStorage. Th
 | SQLite | A single-file database that ships with Python, so there is nothing to install. Django's ORM means switching to PostgreSQL later only changes the settings |
 | python-dotenv | Loads settings such as the secret key from a local `.env` file, so secrets stay out of the code |
 | scikit-learn | Trains small neural networks on real datasets, so every run in the database is a real result |
+| Celery | Runs the training jobs in a separate worker process, so the web page never waits for them |
+| Redis | The broker: the queue where Celery's task messages wait for a worker |
 | Ruff | Linter and formatter, with Django-specific rules turned on |
 | GitHub Actions | Runs lint, Django's checks, and the tests on every pull request |
 
@@ -55,6 +78,14 @@ Until you run `train_runs`, the database is empty and the pages say so.
 
 Projects and runs belong to the user they were trained for, and you only see your own. Log in (or sign up on the site) with the same username you gave to `train_runs`.
 
+**Background training (optional).** The **Train a network** button needs a Celery worker in a second terminal:
+
+```bash
+celery -A config worker --pool=solo --loglevel=info
+```
+
+It expects Redis on `localhost:6379`. Without Redis, put `CELERY_BROKER_URL=filesystem://` in `.env` first (both the server and the worker read it). See [Background training with Celery](#background-training-with-celery).
+
 ### Settings
 
 The defaults work for local development with no extra setup. To override them, copy `.env.example` to `.env` and edit the values. The `.env` file is ignored by git.
@@ -64,6 +95,9 @@ The defaults work for local development with no extra setup. To override them, c
 | `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Must be set in production | A development-only key |
 | `DJANGO_DEBUG` | `true` shows detailed error pages. Must be `false` in production | `true` |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated host names the site can be served from | `localhost,127.0.0.1` |
+| `CELERY_BROKER_URL` | Where Celery's queue is: Redis, RabbitMQ (`amqp://...`), or `filesystem://` | `redis://localhost:6379/0` |
+| `CELERY_TASK_ALWAYS_EAGER` | `true` runs background tasks inside the request, with no worker | `false` |
+| `RUNBOARD_API_KEY` | Read by `scripts/post_run.py`, not by the server: your API key | None |
 
 ### Commands
 
@@ -102,17 +136,69 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   tasks.py             Celery tasks: background training, and the nightly summary repair
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
-templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
+  management/commands/refresh_summaries.py   Repairs every project's stored summary
+  signals.py           Keeps each project's run count and best accuracy up to date
+  validators.py        Field validators for runs
+  tests.py             The tracker's tests
+templates/     Project-wide templates: base layout, navigation, the 400, 404, and 500 pages, and the
+               form field partial
 static/        Project-wide static files (favicon)
 scripts/       post_run.py: trains a network and sends the result with an API key
 manage.py      Command-line tool for every Django command
 ```
 
-More apps are added as features are built.
+## How it was built
+
+The backend was built in 16 small pull requests, one topic each. They are **stacked**: each PR is based on the one before it, so each shows only its own changes, and they are reviewed in order. Every PR has a description, a "How to test" section, and screenshots, and CI checks each one.
+
+| PR | Title | Topics |
+|---|---|---|
+| [#1](https://github.com/mary270/runboard-backend/pull/1) | Set up Django project with custom user model, Ruff, and CI | Project and apps, settings, the custom user model before the first migration, linting, CI |
+| [#2](https://github.com/mary270/runboard-backend/pull/2) | Add URL routing and function-based views | `path()`, `include()`, namespaces, path converters, function views |
+| [#3](https://github.com/mary270/runboard-backend/pull/3) | Render pages with templates and a shared base layout | Templates, `{% extends %}`, blocks, partials, static files, the 404 page |
+| [#4](https://github.com/mary270/runboard-backend/pull/4) | Add database models, migrations, ORM queries, and real training runs | Models, relationships, migrations, the ORM, `filter()` vs `get()`, the admin, a management command |
+| [#5](https://github.com/mary270/runboard-backend/pull/5) | Convert the views to class-based views and add project and run pages | Generic class-based views, mixins, `get_queryset()`, pagination |
+| [#6](https://github.com/mary270/runboard-backend/pull/6) | Add forms, model forms, and the create, update, and delete views | Forms, ModelForms, validation, initial values, `CreateView` / `UpdateView` / `DeleteView`, messages |
+| [#7](https://github.com/mary270/runboard-backend/pull/7) | Add login, logout, and sign-up, and make projects and runs private | Login and logout, sign-up, sessions, `LoginRequiredMixin`, per-user data |
+| [#8](https://github.com/mary270/runboard-backend/pull/8) | Extend the user model and add model inheritance | Extending the custom user, abstract base classes, proxy models, multi-table inheritance, data migrations |
+| [#9](https://github.com/mary270/runboard-backend/pull/9) | Add model validation, save() overrides, and signals | Validators, `clean()`, constraints, overriding `save()`, `pre_save` / `post_save` / `post_delete` signals |
+| [#10](https://github.com/mary270/runboard-backend/pull/10) | Add custom managers and QuerySets | Custom QuerySets, `as_manager()`, `from_queryset()`, a filtering manager |
+| [#11](https://github.com/mary270/runboard-backend/pull/11) | Add custom template tags and filters | A filter, simple tags, an inclusion tag, escaping |
+| [#12](https://github.com/mary270/runboard-backend/pull/12) | Add custom exceptions, decorators, and a run comparison page | Custom exceptions, `Http404` / `BadRequest`, error pages, built-in and custom decorators |
+| [#13](https://github.com/mary270/runboard-backend/pull/13) | Add API key authentication middleware and a runs API | Custom middleware, API key authentication, a JSON API, a script that uses it |
+| [#14](https://github.com/mary270/runboard-backend/pull/14) | Use advanced queries: select/prefetch_related, bulk and get/update_or_create | `select_related`, `prefetch_related`, `get_or_create`, `update_or_create`, `bulk_create`, `bulk_update`, `annotate`, `aggregate` |
+| [#15](https://github.com/mary270/runboard-backend/pull/15) | Train networks in the background with Celery and Redis | Celery, Redis, tasks, `on_commit()`, beat, testing a worker |
+| [#16](https://github.com/mary270/runboard-backend/pull/16) | Complete the README | This README: the topic map, the PR list, tests, and production notes |
+
+### Where each topic of the assignment is
+
+| Topic | PR | Where to look |
+|---|---|---|
+| URLs and views | [#2](https://github.com/mary270/runboard-backend/pull/2) | `config/urls.py`, `tracker/urls.py`, `tracker/views.py` |
+| Class-based views | [#5](https://github.com/mary270/runboard-backend/pull/5), [#6](https://github.com/mary270/runboard-backend/pull/6) | `tracker/views.py`, `accounts/views.py` |
+| Models, migrations, and the ORM | [#4](https://github.com/mary270/runboard-backend/pull/4) | `tracker/models.py`, `tracker/migrations/` |
+| "Find" vs `get()` | [#4](https://github.com/mary270/runboard-backend/pull/4) | [`filter()` vs `get()`](#filter-vs-get), `FilterVersusGetTests` |
+| Forms, ModelForms, and initial values | [#6](https://github.com/mary270/runboard-backend/pull/6) | `tracker/forms.py`, `RunCreateView`, `InitialValuePrecedenceTests` |
+| Login and logout | [#7](https://github.com/mary270/runboard-backend/pull/7) | `accounts/views.py`, `accounts/forms.py` |
+| Exceptions, custom exceptions, and decorators | [#12](https://github.com/mary270/runboard-backend/pull/12) | `tracker/exceptions.py`, `tracker/decorators.py`, `run_compare` |
+| Templating and extending templates | [#3](https://github.com/mary270/runboard-backend/pull/3) | `templates/base.html`, every page template |
+| Custom template tags | [#11](https://github.com/mary270/runboard-backend/pull/11) | `tracker/templatetags/runboard.py` |
+| Custom user model | [#1](https://github.com/mary270/runboard-backend/pull/1), [#8](https://github.com/mary270/runboard-backend/pull/8) | `accounts/models.py` |
+| Model inheritance | [#8](https://github.com/mary270/runboard-backend/pull/8) | `TimeStampedModel`, `TopRun`, `ImageDataset` in `tracker/models.py` |
+| Overriding `save()` | [#9](https://github.com/mary270/runboard-backend/pull/9) | `Dataset.save()`, `Run.save()` |
+| `pre_save` and `post_save` signals | [#9](https://github.com/mary270/runboard-backend/pull/9) | `tracker/signals.py` |
+| Managers and custom managers | [#10](https://github.com/mary270/runboard-backend/pull/10) | `tracker/managers.py` |
+| Model validation | [#9](https://github.com/mary270/runboard-backend/pull/9) | `tracker/validators.py`, `Run.clean()`, `Run.Meta.constraints` |
+| Middleware (custom authentication) | [#13](https://github.com/mary270/runboard-backend/pull/13) | `accounts/middleware.py` |
+| `create`, `get_or_create`, `update_or_create` | [#4](https://github.com/mary270/runboard-backend/pull/4), [#14](https://github.com/mary270/runboard-backend/pull/14) | `train_runs.py` |
+| `bulk_create`, `bulk_update` | [#14](https://github.com/mary270/runboard-backend/pull/14) | `train_runs.py`, `refresh_summaries.py` |
+| `select_related`, `prefetch_related` | [#14](https://github.com/mary270/runboard-backend/pull/14) | `RunQuerySet.with_related()` |
+| Redis, RabbitMQ, and Celery | [#15](https://github.com/mary270/runboard-backend/pull/15) | `config/celery.py`, `tracker/tasks.py` |
+| Linting | [#1](https://github.com/mary270/runboard-backend/pull/1) | `pyproject.toml`, `.github/workflows/` |
+
+Each topic also has its own section below, under "Django concepts used", with the reasons for the choices I made.
 
 ## Django concepts used
-
-_A full table mapping each topic to its files is added in the final docs PR._
 
 | Concept | Where |
 |---|---|
@@ -209,7 +295,7 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Celery beat: a task on a schedule (`crontab`) | `CELERY_BEAT_SCHEDULE` in `config/settings.py` |
 | Testing Celery: `apply()`, eager mode, `captureOnCommitCallbacks()`, and a real worker in a thread | `TrainRunTaskTests`, `EagerTrainingTests`, `CeleryWorkerTests` in `tracker/tests.py` |
 
-### Pages so far
+### Pages
 
 | Address | View class | What it shows |
 |---|---|---|
@@ -334,7 +420,7 @@ Authentication answers "who are you?", and authorization answers "what are you a
 
 The mixins are listed after `LoginRequiredMixin`, so a visitor is sent to log in before the view tries to read `request.user`.
 
-Things I left out: extra fields on the user (the next PR), changing or resetting a password, and email verification. Anyone who can reach the site can sign up, which is fine for development but would need a decision before real use.
+Things I left out: changing or resetting a password, and email verification. (The extra profile fields came later, in "Advanced models".) Anyone who can reach the site can sign up, which is fine for development but would need a decision before real use.
 
 ### Advanced models
 
@@ -525,7 +611,7 @@ The pages also show each run's tags now, which would have added another query pe
 | `get_or_create(lookup, defaults=...)` | Returns it, unchanged | Creates it with the lookup and `defaults` |
 | `update_or_create(lookup, defaults=...)` | Writes `defaults` to it | Creates it with the lookup and `defaults` |
 
-`train_runs` uses `update_or_create()` for the datasets: their facts (number of samples, the task) come from the code and the real data, so running the command puts them back if they were changed. It uses `get_or_create()` for projects, models, and tags, which belong to the user or are shared, so it never changes an existing one. Before this PR, the command had its own `find_or_create()` written with `filter().first()`. Both built-in methods also return `created`, `True` or `False`.
+`train_runs` uses `update_or_create()` for the datasets: their facts (number of samples, the task) come from the code and the real data, so running the command puts them back if they were changed. It uses `get_or_create()` for projects, models, and tags, which belong to the user or are shared, so it never changes an existing one. At first, the command had its own `find_or_create()` written with `filter().first()`. Both built-in methods also return `created`, `True` or `False`.
 
 ### Background training with Celery
 
@@ -571,9 +657,11 @@ I checked the filesystem broker with a real worker. The request answered at once
 
 ```
 User --owns--> Project --has many--> Run <--uses-- MLModel
-                  |                   |
-                  |                   +--many-to-many-- Tag
-                  +--trained on--> Dataset
+ |                |                   |
+ |                |                   +--many-to-many-- Tag
+ |                +--trained on--> Dataset  (ImageDataset adds a width and a height)
+ |                +--has many--> TrainingJob --created (one-to-one)--> Run
+ +--has many--> ApiKey
 ```
 
 | Table | What it holds |
@@ -584,6 +672,9 @@ User --owns--> Project --has many--> Run <--uses-- MLModel
 | `Project` | A group of runs on one dataset, owned by one user. It stores a summary of its runs (`run_count` and `best_accuracy`) |
 | `Tag` | A label that can be put on many runs |
 | `Run` | One training run: optimizer, learning rate, batch size, epochs, accuracy, loss, notes, and when it was created and last updated |
+| `TrainingJob` | A request to train a network in the background: its settings, status, Celery task id, error, and the run it created |
+| `User` (accounts) | Django's user, plus a display name, an institution, and a bio |
+| `ApiKey` (accounts) | A key a script can use instead of logging in. Only its SHA-256 hash is stored |
 
 In Django, a "model" is a database table. It has nothing to do with machine learning models, which is why the class for network shapes is called `MLModel`.
 
@@ -624,6 +715,22 @@ Some things I noticed while looking at the results, so they are not a surprise:
 
 The command uses `update_or_create()` for the datasets, `get_or_create()` for projects, models, and tags, and saves each dataset's new runs with one `bulk_create()` (see "Advanced queries").
 
+## Tests
+
+```bash
+python manage.py test
+```
+
+There are 431 tests, in `accounts/tests.py` and `tracker/tests.py`. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
+
+What they cover, besides each page and form:
+
+- **Privacy**: someone else's project, run, job, or key is always a 404, and the API refuses a browser session without a key
+- **The models' rules**: validators, `clean()`, the database constraints, `save()`, and the signals, including what `bulk_create()` and `update()` skip
+- **Both data migrations**, run forwards on a test database with `MigrationExecutor`
+- **Query counts**: each list page makes the same number of queries with 2 rows as with 8
+- **The real thing where it matters**: `scripts/post_run.py` against a live server (`LiveServerTestCase`), and a real Celery worker taking a job from a queue
+
 ## Linting and CI
 
 Ruff checks the code for mistakes (unused imports, likely bugs, import order, Django-specific issues) and keeps the formatting consistent. Migration files are skipped because Django generates them.
@@ -635,3 +742,13 @@ A GitHub Actions workflow runs on every pull request, including stacked PRs:
 3. `python manage.py check`
 4. `python manage.py makemigrations --check --dry-run` (fails if a model changed without a migration)
 5. `python manage.py test`
+
+## What I would change for production
+
+This is a learning project that runs on my laptop. To put it online I would:
+
+- Use **PostgreSQL** instead of SQLite (only `DATABASES` changes, thanks to the ORM), and run `migrate` as part of each deploy
+- Set `DJANGO_DEBUG=false`, a real `DJANGO_SECRET_KEY`, and `DJANGO_ALLOWED_HOSTS`, and serve it with **Gunicorn** behind a web server, with HTTPS
+- **Compile Tailwind** ahead of time instead of loading it from a CDN, and serve static files with WhiteNoise or the web server
+- Run **Redis** and the **Celery worker and beat** as services that restart on their own, and give the training task a time limit
+- Rate-limit the API, and log in a format a monitoring tool can read

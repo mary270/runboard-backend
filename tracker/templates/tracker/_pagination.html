@@ -1,16 +1,17 @@
-{# A partial: Previous / Next links for a paginated ListView. Uses page_obj and query_string. #}
+{# A partial: Previous / Next links for a paginated ListView. url_with keeps the filters in the address. #}
+{% load runboard %}
 {% if is_paginated %}
   <nav aria-label="Pages" class="mt-4 flex items-center justify-between text-sm">
     <div class="w-24">
       {% if page_obj.has_previous %}
-        <a href="?{% if query_string %}{{ query_string }}&amp;{% endif %}page={{ page_obj.previous_page_number }}"
+        <a href="{% url_with page=page_obj.previous_page_number %}"
            class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">← Previous</a>
       {% endif %}
     </div>
     <p class="text-slate-600 dark:text-slate-400">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</p>
     <div class="w-24 text-right">
       {% if page_obj.has_next %}
-        <a href="?{% if query_string %}{{ query_string }}&amp;{% endif %}page={{ page_obj.next_page_number }}"
+        <a href="{% url_with page=page_obj.next_page_number %}"
            class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Next →</a>
       {% endif %}
     </div>

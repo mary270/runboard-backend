@@ -1,20 +1,9 @@
-{# nav_section is set by the view (NavSectionMixin) to name the section being shown. #}
-{% with current=nav_section %}
+{# nav_section is set by the view (NavSectionMixin); nav_link reads it to mark the current link. #}
+{% load runboard %}
 <nav aria-label="Main" class="flex flex-wrap gap-1 text-sm">
-  <a href="{% url 'tracker:home' %}"
-     {% if current == 'home' %}aria-current="page"{% endif %}
-     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">Home</a>
-  <a href="{% url 'tracker:dataset_list' %}"
-     {% if current == 'datasets' %}aria-current="page"{% endif %}
-     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">Datasets</a>
-  <a href="{% url 'tracker:project_list' %}"
-     {% if current == 'projects' %}aria-current="page"{% endif %}
-     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">Projects</a>
-  <a href="{% url 'tracker:run_list' %}"
-     {% if current == 'runs' %}aria-current="page"{% endif %}
-     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">Runs</a>
-  <a href="{% url 'tracker:about' %}"
-     {% if current == 'about' %}aria-current="page"{% endif %}
-     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">About</a>
+  {% nav_link 'tracker:home' 'Home' 'home' %}
+  {% nav_link 'tracker:dataset_list' 'Datasets' 'datasets' %}
+  {% nav_link 'tracker:project_list' 'Projects' 'projects' %}
+  {% nav_link 'tracker:run_list' 'Runs' 'runs' %}
+  {% nav_link 'tracker:about' 'About' 'about' %}
 </nav>
-{% endwith %}

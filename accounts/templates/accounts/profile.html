@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% load runboard %}
 
 {% block title %}Your profile | {{ block.super }}{% endblock %}
 
@@ -31,7 +32,7 @@
     </div>
     <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
       <dt class="text-xs text-slate-500 dark:text-slate-400">Best accuracy</dt>
-      <dd class="mt-1 text-lg font-semibold">{% if best_run %}{{ best_run.accuracy_percent }}{% else %}—{% endif %}</dd>
+      <dd class="mt-1 text-lg font-semibold">{{ best_run.accuracy|percent }}</dd>
     </div>
     <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
       <dt class="text-xs text-slate-500 dark:text-slate-400">Member since</dt>

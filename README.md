@@ -88,6 +88,7 @@ accounts/      App for users: the custom user model, and the login, logout, and 
 tracker/       App for the tracker itself: models, pages, and the training command
   models.py            Dataset, MLModel, Project, Tag, and Run tables
   managers.py          Custom managers and QuerySets (Run.objects.for_user(), top(), ...)
+  templatetags/runboard.py   Custom template tags and filters ({% load runboard %})
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
 templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
@@ -167,6 +168,10 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Custom QuerySet methods that chain (`for_user()`, `top()`, `on_dataset()`) | `tracker/managers.py`, used in `tracker/views.py` |
 | `QuerySet.as_manager()` and `Manager.from_queryset()` | `Project.objects`, `Run.objects` in `tracker/models.py` |
 | A manager that overrides `get_queryset()`, as a proxy model's default manager | `TopRunManager`, `TopRun` |
+| A custom filter with an optional argument (`percent`, `percent:0`) | `tracker/templatetags/runboard.py` |
+| A simple tag with `takes_context` that builds safe HTML with `format_html()` (`nav_link`) | `tracker/templatetags/runboard.py`, `templates/_nav.html` |
+| A simple tag that reads the request (`url_with`) | `tracker/templatetags/runboard.py`, `tracker/templates/tracker/_pagination.html` |
+| An inclusion tag that renders its own template (`accuracy_badge`) | `tracker/templatetags/runboard.py`, `tracker/templates/tracker/_accuracy_badge.html` |
 
 ### Pages so far
 
@@ -366,6 +371,21 @@ The first manager on a model is its default manager, and related managers are bu
 That is also the danger of this pattern: a filtering default manager hides rows from everything that uses it, such as `dumpdata`. I only did it on the proxy. `Run.objects` stays complete, and Django's `_base_manager`, used when following a relation, is a plain manager that never filters.
 
 **Where it shows.** The runs page has an "Only top runs (98% or more)" box, which adds `.top()` to the chain.
+
+### Custom template tags
+
+Django's template language is small on purpose: no Python in templates. When a page needs some logic, it goes into a template tag or filter, written in Python and loaded with `{% load runboard %}`. Django finds the library because it is `runboard.py` inside the `templatetags` package of an installed app. Every template that uses it has to load it, even one that extends a template that already did.
+
+| Tag or filter | Kind | Example | What it replaced |
+|---|---|---|---|
+| `percent` | Filter, with an optional argument | `{{ run.accuracy\|percent }}` gives `98.7%`, `{{ value\|percent:0 }}` gives `99%`, and nothing gives `—` | `floatformat:1` plus a `%`, and `{% if %}...{% else %}—{% endif %}` blocks |
+| `nav_link` | Simple tag with `takes_context=True` | `{% nav_link 'tracker:run_list' 'Runs' 'runs' %}` | Five copies of the same link with an `{% if %}` for `aria-current` |
+| `url_with` | Simple tag that reads the request | `{% url_with page=2 %}` on `/runs/?dataset=digits` gives `?dataset=digits&page=2` | A `query_string` value the view had to build for the page links |
+| `accuracy_badge` | Inclusion tag | `{% accuracy_badge run.accuracy %}` | A plain number in the runs table. It is now a pill: green for top runs (98% or more), indigo for 90% or more, amber below |
+
+**Which kind to write.** A filter changes one value and takes at most one argument. A simple tag takes any arguments and returns a string; with `takes_context=True` it can also read the page's variables, such as `nav_section` or `request`. An inclusion tag returns a dictionary and renders a small template with it, which is better than building a lot of HTML in Python. It only sees the values it returns, not the page's variables.
+
+**Escaping.** Django escapes what a filter or a simple tag returns, so a run called `<script>` shows as text. `nav_link` returns HTML, so it builds it with `format_html()`, which escapes each value it inserts and marks the result as safe. `url_with` returns plain text on purpose, so its `&` is escaped to `&amp;`, which is what an `href` needs. `mark_safe()` is only used for a fixed string with nothing from the user in it.
 
 ## The database
 

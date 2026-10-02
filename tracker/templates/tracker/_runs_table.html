@@ -1,5 +1,6 @@
 {# A partial: the table of runs, used on the dataset, project, and runs pages. #}
 {# Optional values: mark_best marks the first row as the best run, show_project adds a Project column. #}
+{% load runboard %}
 <div class="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
   <table class="w-full whitespace-nowrap text-left text-sm">
     <thead class="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -31,7 +32,7 @@
           <td class="px-3 py-2 tabular-nums">{{ run.learning_rate }}</td>
           <td class="px-3 py-2 tabular-nums">{{ run.batch_size }}</td>
           <td class="px-3 py-2 tabular-nums">{{ run.epochs }}</td>
-          <td class="px-3 py-2 font-semibold tabular-nums">{{ run.accuracy_percent }}</td>
+          <td class="px-3 py-2 tabular-nums">{% accuracy_badge run.accuracy %}</td>
           <td class="px-3 py-2 tabular-nums">
             {% if run.loss is not None %}{{ run.loss|floatformat:4 }}{% else %}—{% endif %}
           </td>

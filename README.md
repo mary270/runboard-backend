@@ -89,6 +89,9 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   models.py            Dataset, MLModel, Project, Tag, and Run tables
   managers.py          Custom managers and QuerySets (Run.objects.for_user(), top(), ...)
   templatetags/runboard.py   Custom template tags and filters ({% load runboard %})
+  exceptions.py        RunBoard's own exceptions
+  decorators.py        View decorators (server_timing, redirect_on)
+  comparison.py        Comparing two runs side by side
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
 templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
@@ -172,6 +175,12 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | A simple tag with `takes_context` that builds safe HTML with `format_html()` (`nav_link`) | `tracker/templatetags/runboard.py`, `templates/_nav.html` |
 | A simple tag that reads the request (`url_with`) | `tracker/templatetags/runboard.py`, `tracker/templates/tracker/_pagination.html` |
 | An inclusion tag that renders its own template (`accuracy_badge`) | `tracker/templatetags/runboard.py`, `tracker/templates/tracker/_accuracy_badge.html` |
+| Custom exceptions: a base class, default messages, extra details, and subclassing Django's `BadRequest` | `tracker/exceptions.py` |
+| Raising `Http404` and `BadRequest` from a view, and `raise ... from` | `run_compare` in `tracker/views.py` |
+| Custom 400 and 500 pages | `templates/400.html`, `templates/500.html` |
+| Built-in view decorators: `@login_required`, `@require_GET`, and their order | `run_compare` in `tracker/views.py` |
+| Writing decorators with `functools.wraps`, with and without arguments | `tracker/decorators.py` |
+| `method_decorator` to put a function decorator on a class-based view | `RunListView` in `tracker/views.py` |
 
 ### Pages so far
 
@@ -185,7 +194,8 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/projects/` | `ProjectListView` (`ListView`) | Your projects. Needs login |
 | `/projects/<id>/` | `ProjectDetailView` (`DetailView`) | One of your projects, its best run, and its runs. Needs login |
 | `/runs/` | `RunListView` (`ListView`) | Your runs, 10 per page, filterable with `?dataset=`, `?optimizer=` and `?top=on` (checked by a plain form). Needs login |
-| `/runs/<id>/` | `RunDetailView` (`DetailView`) | One of your runs with its settings, results, tags, and notes. Needs login |
+| `/runs/<id>/` | `RunDetailView` (`DetailView`) | One of your runs with its settings, results, tags, and notes, and a box to compare it with another run. Needs login |
+| `/runs/compare/?a=<id>&b=<id>` | `run_compare` (a function view with decorators) | Two of your runs side by side, with the better accuracy and loss highlighted. Needs login |
 | `/projects/new/` | `ProjectCreateView` (`CreateView`) | New project. Needs login |
 | `/runs/new/` | `RunCreateView` (`CreateView`) | Add a run, with starting values. Needs login |
 | `/runs/<id>/edit/` | `RunUpdateView` (`UpdateView`) | Edit your own run. Needs login |
@@ -386,6 +396,30 @@ Django's template language is small on purpose: no Python in templates. When a p
 **Which kind to write.** A filter changes one value and takes at most one argument. A simple tag takes any arguments and returns a string; with `takes_context=True` it can also read the page's variables, such as `nav_section` or `request`. An inclusion tag returns a dictionary and renders a small template with it, which is better than building a lot of HTML in Python. It only sees the values it returns, not the page's variables.
 
 **Escaping.** Django escapes what a filter or a simple tag returns, so a run called `<script>` shows as text. `nav_link` returns HTML, so it builds it with `format_html()`, which escapes each value it inserts and marks the result as safe. `url_with` returns plain text on purpose, so its `&` is escaped to `&amp;`, which is what an `href` needs. `mark_safe()` is only used for a fixed string with nothing from the user in it.
+
+### Exceptions and decorators
+
+The compare page (`/runs/compare/?a=3&b=7`) is a function view, so it shows decorators and exceptions without a class around them. Every way it can go wrong ends differently:
+
+| Problem | What is raised | What the user sees |
+|---|---|---|
+| Not logged in | Nothing: `@login_required` answers first | The login page |
+| A POST instead of a GET | Nothing: `@require_GET` answers | 405 Method Not Allowed |
+| `?a=abc`, or a missing id | `InvalidComparisonRequest`, a subclass of Django's `BadRequest` | The 400 page |
+| Someone else's run, or no such run | `Http404`, from `get_object_or_404()` | The 404 page |
+| The same run twice, or runs on different datasets | `IncompatibleRunsError`, one of RunBoard's own errors | The page they came from, with the reason as a red message |
+
+**Custom exceptions.** `RunBoardError` is the base class for errors the user can fix, so `except RunBoardError` catches all of them. Each has a default message and can carry extra details (`IncompatibleRunsError` keeps the two runs). `InvalidComparisonRequest` inherits from `BadRequest` instead: Django already turns `BadRequest`, `PermissionDenied`, and `Http404` raised in a view into a 400, 403, or 404 response, so the view doesn't catch it. When the id isn't a number, the view raises it with `raise ... from error`, which keeps the original `ValueError` attached for the logs. Any other exception is a bug and becomes a 500. `500.html` extends nothing and uses no variables, because Django renders it with an empty context, and something has already gone wrong.
+
+With `DEBUG` on, Django shows its yellow debug page instead of 400.html and 500.html. The tests run with `DEBUG` off, so they check the real pages.
+
+**Decorators.** A decorator takes a function and returns a new one that wraps it. `@server_timing` above `def view` is the same as `view = server_timing(view)`.
+
+- `@server_timing` times the view and adds a `Server-Timing` header (the browser shows it in the developer tools, under Network > Timing).
+- `@redirect_on(IncompatibleRunsError, to='tracker:run_list')` takes arguments, so it is one level deeper: a function that returns the decorator. It catches only the errors it is given, shows the message, and goes back to the previous page. The `Referer` header can be set by anyone, so it is checked with `url_has_allowed_host_and_scheme()`, as the login page checks `?next=`.
+- Both use `functools.wraps`, which copies the view's name and docstring onto the wrapper.
+- Order matters. Decorators wrap from the bottom up, so the top one runs first. `@login_required` is on top, so a visitor is sent to log in before anything else is checked.
+- A function decorator can't go straight on a class. `@method_decorator(server_timing, name='dispatch')` adapts it, and puts it around `dispatch()`, which every request to `RunListView` goes through.
 
 ## The database
 

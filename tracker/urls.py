@@ -20,6 +20,7 @@ urlpatterns = [
     path('projects/<int:pk>/', views.ProjectDetailView.as_view(), name='project_detail'),
     path('runs/', views.RunListView.as_view(), name='run_list'),
     path('runs/new/', views.RunCreateView.as_view(), name='run_create'),
+    path('runs/compare/', views.run_compare, name='run_compare'),
     path('runs/<int:pk>/', views.RunDetailView.as_view(), name='run_detail'),
     path('runs/<int:pk>/edit/', views.RunUpdateView.as_view(), name='run_update'),
     path('runs/<int:pk>/delete/', views.RunDeleteView.as_view(), name='run_delete'),

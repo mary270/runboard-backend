@@ -13,11 +13,15 @@ UpdateView for tracker/run_form.html, and DeleteView for tracker/run_confirm_del
 from functools import cached_property
 
 from django.contrib import messages
+from django.contrib.auth.decorators import login_required
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.messages.views import SuccessMessageMixin
 from django.http import HttpResponseRedirect, JsonResponse
+from django.shortcuts import get_object_or_404, render
 from django.urls import reverse_lazy
+from django.utils.decorators import method_decorator
 from django.views import View
+from django.views.decorators.http import require_GET
 from django.views.generic import (
     CreateView,
     DeleteView,
@@ -28,6 +32,9 @@ from django.views.generic import (
     UpdateView,
 )
 
+from .comparison import compare_runs
+from .decorators import redirect_on, server_timing
+from .exceptions import IncompatibleRunsError, InvalidComparisonRequest
 from .forms import ProjectForm, RunFilterForm, RunForm
 from .models import TOP_ACCURACY, Dataset, Optimizer, Project, Run
 
@@ -148,6 +155,9 @@ class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, D
         return context
 
 
+# A function decorator can't go straight on a class. method_decorator() adapts it to a
+# method, and name='dispatch' wraps dispatch(), which every request goes through.
+@method_decorator(server_timing, name='dispatch')
 class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
     """The user's own runs, filterable from the address (/runs/?dataset=digits&top=on).
 
@@ -192,6 +202,50 @@ class RunDetailView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DetailVie
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        # The user's other runs, offered in the "compare with" box.
+        others = Run.objects.for_user(self.request.user).exclude(pk=self.object.pk)
+        context['compare_choices'] = others.select_related('project')
+        return context
+
+
+def _run_id_from(request, key):
+    """The run id in ?a= or ?b=. A missing or non-number value is a bad request (400)."""
+    value = request.GET.get(key, '')
+    try:
+        return int(value)
+    except ValueError as error:
+        # "from error" keeps the original ValueError attached, for the logs.
+        raise InvalidComparisonRequest(f'"{key}" must be a run id, not "{value}".') from error
+
+
+# Decorators run from the top down on the way in. login_required is first, so a visitor
+# who is not logged in is sent to the login page before anything else happens.
+@login_required
+@require_GET
+@server_timing
+@redirect_on(IncompatibleRunsError, to='tracker:run_list')
+def run_compare(request):
+    """Compare two of the user's runs side by side: /runs/compare/?a=3&b=7.
+
+    Each problem ends differently:
+    - a broken address raises InvalidComparisonRequest, and Django answers with a 400
+    - someone else's run, or one that doesn't exist, is a 404 from get_object_or_404()
+    - two runs that can't be compared raise IncompatibleRunsError, and @redirect_on turns
+      it into a message on the previous page
+    """
+    runs = Run.objects.for_user(request.user).select_related('project__dataset', 'ml_model')
+    left = get_object_or_404(runs, pk=_run_id_from(request, 'a'))
+    right = get_object_or_404(runs, pk=_run_id_from(request, 'b'))
+    context = {
+        'left': left,
+        'right': right,
+        'rows': compare_runs(left, right),
+        'nav_section': 'runs',
+    }
+    return render(request, 'tracker/run_compare.html', context)
 
 
 # Starting values for the "add a run" form.

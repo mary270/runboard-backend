@@ -17,7 +17,13 @@ from django.db.models import Q
 from django.urls import reverse
 from django.utils.text import slugify
 
-from .managers import TOP_ACCURACY, ProjectQuerySet, RunManager, TopRunManager
+from .managers import (
+    TOP_ACCURACY,
+    ProjectQuerySet,
+    RunManager,
+    TopRunManager,
+    TrainingJobQuerySet,
+)
 from .validators import validate_learning_rate, validate_run_name
 
 
@@ -336,3 +342,57 @@ class TopRun(Run):
         proxy = True
         verbose_name = 'top run'
         ordering = ['-accuracy', 'epochs', 'name']
+
+
+class TrainingJob(TimeStampedModel):
+    """A request to train a network in the background, and what became of it.
+
+    The web page creates the job and hands its id to a Celery task. The task trains the
+    network in a separate worker process, saves the Run, and records the outcome here, so
+    the page can show the progress.
+    """
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        RUNNING = 'running', 'Running'
+        SUCCEEDED = 'succeeded', 'Succeeded'
+        FAILED = 'failed', 'Failed'
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='training_jobs')
+    ml_model = models.ForeignKey(MLModel, on_delete=models.PROTECT, related_name='training_jobs')
+    optimizer = models.CharField(max_length=10, choices=Optimizer.choices)
+    learning_rate = models.FloatField(validators=[validate_learning_rate])
+    max_epochs = models.PositiveIntegerField(
+        validators=[MinValueValidator(1), MaxValueValidator(500)],
+        help_text='Training stops earlier if the loss stops improving.',
+    )
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.QUEUED)
+    # The id Celery gave the task, to find it in the worker's log.
+    task_id = models.CharField(max_length=255, blank=True)
+    # The run the job created. SET_NULL: deleting the run keeps the job's history.
+    run = models.OneToOneField(
+        Run, null=True, blank=True, on_delete=models.SET_NULL, related_name='training_job'
+    )
+    error = models.TextField(blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    objects = TrainingJobQuerySet.as_manager()
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'Job {self.pk}: {self.ml_model} on {self.project} ({self.get_status_display()})'
+
+    def get_absolute_url(self):
+        return reverse('tracker:training_job_detail', args=[self.pk])
+
+    @property
+    def is_finished(self):
+        return self.status in {self.Status.SUCCEEDED, self.Status.FAILED}
+
+    @property
+    def run_name(self):
+        """A name for the run, unique because it includes the job's id."""
+        return f'{slugify(self.ml_model.name)}-{self.optimizer}-lr{self.learning_rate}-job{self.pk}'

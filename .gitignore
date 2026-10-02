@@ -13,6 +13,10 @@ media/
 # Secrets and local settings
 .env
 
+# Celery: the filesystem broker's folder, and celery beat's schedule file
+.celery-broker/
+celerybeat-schedule*
+
 # Tools
 .ruff_cache/
 .coverage

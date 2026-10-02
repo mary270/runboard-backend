@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun
+from .models import Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun, TrainingJob
 
 
 @admin.register(Dataset)
@@ -68,3 +68,20 @@ class TopRunAdmin(RunAdmin):
     def has_add_permission(self, request):
         # A proxy is another view of existing runs. New runs are added as ordinary runs.
         return False
+
+
+@admin.register(TrainingJob)
+class TrainingJobAdmin(admin.ModelAdmin):
+    list_display = ['pk', 'project', 'ml_model', 'optimizer', 'learning_rate', 'status', 'run']
+    list_filter = ['status']
+    list_select_related = ['project', 'ml_model', 'run']
+    readonly_fields = [
+        'status',
+        'task_id',
+        'run',
+        'error',
+        'started_at',
+        'finished_at',
+        'created_at',
+        'updated_at',
+    ]

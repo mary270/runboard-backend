@@ -455,8 +455,17 @@ The API view is `csrf_exempt`, because a script has no CSRF token. That is only 
 
 **The script.** `scripts/post_run.py` is what a training script on another computer would do. It doesn't import Django. It trains a scikit-learn network with the same data split as `train_runs`, then sends the result with `urllib`:
 
+The key goes in an environment variable, never in the code. The command depends on the terminal:
+
+| Terminal | Command |
+|---|---|
+| PowerShell (the prompt starts with `PS`) | `$env:RUNBOARD_API_KEY="rb_..."` |
+| Command Prompt | `set RUNBOARD_API_KEY=rb_...` |
+| macOS or Linux | `export RUNBOARD_API_KEY=rb_...` |
+
+In PowerShell, `set` is a different command, so the script wouldn't see the key. The variable lasts until the terminal is closed. Then:
+
 ```bash
-set RUNBOARD_API_KEY=rb_...        # on macOS or Linux: export RUNBOARD_API_KEY=rb_...
 python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden 64 --optimizer adam --lr 0.005
 ```
 

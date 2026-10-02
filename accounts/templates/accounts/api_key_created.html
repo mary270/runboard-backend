@@ -15,9 +15,14 @@
   </div>
 
   <h2 class="mt-8 font-semibold">Use it from a script</h2>
-  <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">In a Windows command prompt, from the project folder:</p>
-  <pre class="mt-2 max-w-2xl overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-slate-100">set RUNBOARD_API_KEY={{ raw_key }}
-python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden 64 --optimizer adam --lr 0.005</pre>
+  <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
+    From the project folder, put the key in an environment variable. In PowerShell (the prompt starts with <code>PS</code>):
+  </p>
+  <pre class="mt-2 max-w-2xl overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-slate-100">$env:RUNBOARD_API_KEY="{{ raw_key }}"</pre>
+  <p class="mt-3 text-sm text-slate-600 dark:text-slate-400">Or in Command Prompt:</p>
+  <pre class="mt-2 max-w-2xl overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-slate-100">set RUNBOARD_API_KEY={{ raw_key }}</pre>
+  <p class="mt-3 text-sm text-slate-600 dark:text-slate-400">Then, in the same window:</p>
+  <pre class="mt-2 max-w-2xl overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs text-slate-100">python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden 64 --optimizer adam --lr 0.005</pre>
 
   <a href="{% url 'accounts:profile' %}"
      class="mt-6 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">I have copied it</a>

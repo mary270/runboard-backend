@@ -624,6 +624,9 @@ class ApiKeyPageTests(TestCase):
         self.assertContains(response, raw_key)
         self.assertEqual(ApiKey.find_active(raw_key).user, self.user)
         self.assertIn('no-cache', response['Cache-Control'])
+        # Both Windows terminals are shown: PowerShell's set is a different command.
+        self.assertContains(response, f'$env:RUNBOARD_API_KEY="{raw_key}"')
+        self.assertContains(response, f'set RUNBOARD_API_KEY={raw_key}')
 
         profile = self.client.get(reverse('accounts:profile'))
         self.assertContains(profile, 'laptop')

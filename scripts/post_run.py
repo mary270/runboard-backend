@@ -4,7 +4,9 @@ This is what a training script on another computer would do. It doesn't import D
 touch the database: it trains with scikit-learn, then talks to RunBoard over HTTP, with
 the key in the Authorization header.
 
-    set RUNBOARD_API_KEY=rb_...          (Windows; on macOS or Linux: export RUNBOARD_API_KEY=...)
+    $env:RUNBOARD_API_KEY="rb_..."      (PowerShell)
+    set RUNBOARD_API_KEY=rb_...          (Command Prompt)
+    export RUNBOARD_API_KEY=rb_...       (macOS or Linux)
     python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden 64 \
         --optimizer adam --lr 0.005
 

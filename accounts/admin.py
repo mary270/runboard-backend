@@ -16,7 +16,17 @@ class UserAdmin(DjangoUserAdmin):
         *DjangoUserAdmin.add_fieldsets,
         ('Profile', {'fields': ('display_name', 'institution')}),
     )
-    list_display = ('username', 'display_name', 'institution', 'is_staff')
+    list_display = ('username', 'display_name', 'institution', 'role', 'is_staff')
+    # The role is a group, so the built-in "groups" filter filters by role.
+    list_filter = ('groups', 'is_staff', 'is_superuser', 'is_active')
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related('groups')
+
+    @admin.display(description='Role')
+    def role(self, user):
+        return user.role or '-'
+
     search_fields = (*DjangoUserAdmin.search_fields, 'display_name', 'institution')
 
 

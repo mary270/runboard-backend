@@ -3038,9 +3038,10 @@ class RunsApiTests(TestCase):
         for number in range(5):
             make_run(self.project, name=f'run-{number}')
 
-        # The key lookup, last_used_at, the runs with their project, dataset and model,
-        # and the tags in one go.
-        with self.assertNumQueries(4):
+        # The key lookup, last_used_at, the user's permissions and their groups'
+        # permissions (has_perm() loads both once), the runs with their project, dataset
+        # and model, and the tags in one go.
+        with self.assertNumQueries(6):
             self.client.get(self.url, HTTP_AUTHORIZATION=f'Bearer {self.raw_key}')
 
 

@@ -1,0 +1,9 @@
+{# A small pill with a user's role. Expects `role`: Researcher, Reviewer, Admin, or None. #}
+{% if role %}
+  <span class="rounded-full px-2 py-0.5 text-xs font-medium
+    {% if role == 'Admin' %}bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-200
+    {% elif role == 'Reviewer' %}bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200
+    {% else %}bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200{% endif %}">{{ role }}</span>
+{% else %}
+  <span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">No role</span>
+{% endif %}

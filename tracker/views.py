@@ -13,8 +13,8 @@ UpdateView for tracker/run_form.html, and DeleteView for tracker/run_confirm_del
 from functools import cached_property
 
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
-from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.auth.decorators import login_required, permission_required
+from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.contrib.messages.views import SuccessMessageMixin
 from django.db import transaction
 from django.http import HttpResponseRedirect, JsonResponse
@@ -57,21 +57,42 @@ class NavSectionMixin:
         return context
 
 
-class OwnProjectsMixin:
-    """Only let a user reach their own projects.
+class RoleRequiredMixin(LoginRequiredMixin, PermissionRequiredMixin):
+    """Log in first, then have the permission the view names in permission_required.
 
-    Someone else's project is a 404, not a 403. A 403 would confirm that it exists.
+    A visitor who is not logged in is sent to the login page. A logged-in user whose role
+    lacks the permission gets a 403 (templates/403.html): they may know the page exists,
+    they just can't use it. Someone else's private row is still a 404, from the querysets
+    below, because a 403 there would confirm that it exists.
     """
 
+
+class VisibleProjectsMixin:
+    """The projects the user may look at: their own, or everyone's for a Reviewer or Admin."""
+
     def get_queryset(self):
-        return Project.objects.for_user(self.request.user)
+        return Project.objects.visible_to(self.request.user)
+
+
+class VisibleRunsMixin:
+    def get_queryset(self):
+        return Run.objects.visible_to(self.request.user).with_related()
 
 
 class OwnRunsMixin:
-    """Only let a user reach their own runs. Someone else's run is a 404."""
+    """Only the user's own runs, for changing them. Someone else's run is a 404."""
 
     def get_queryset(self):
         return Run.objects.for_user(self.request.user).with_related()
+
+
+class OwnerContextMixin:
+    """Put is_owner in the context, so the page only offers buttons the user can use."""
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['is_owner'] = self.get_owner() == self.request.user
+        return context
 
 
 class HomeView(NavSectionMixin, TemplateView):
@@ -81,10 +102,11 @@ class HomeView(NavSectionMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['datasets'] = Dataset.objects.all()
-        # Runs are private, so the count is the logged-in user's own. It is None for a
-        # visitor who is not logged in.
+        # The runs the user can see: their own, or everyone's for a Reviewer or Admin. It is
+        # None for a visitor who is not logged in.
         user = self.request.user
-        context['run_count'] = Run.objects.for_user(user).count() if user.is_authenticated else None
+        runs = Run.objects.visible_to(user)
+        context['run_count'] = runs.count() if user.is_authenticated else None
         return context
 
 
@@ -134,14 +156,15 @@ class DatasetDetailView(NavSectionMixin, DetailView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        # for_user() already returns no runs for a visitor who is not logged in.
+        # visible_to() returns no runs for a visitor who is not logged in.
         context['runs'] = (
-            Run.objects.for_user(self.request.user).on_dataset(self.object).with_related()
+            Run.objects.visible_to(self.request.user).on_dataset(self.object).with_related()
         )
         return context
 
 
-class ProjectListView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, ListView):
+class ProjectListView(RoleRequiredMixin, NavSectionMixin, VisibleProjectsMixin, ListView):
+    permission_required = 'tracker.view_project'
     model = Project
     context_object_name = 'projects'
     nav_section = 'projects'
@@ -151,10 +174,16 @@ class ProjectListView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, Lis
         return super().get_queryset().select_related('dataset', 'owner')
 
 
-class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, DetailView):
+class ProjectDetailView(
+    RoleRequiredMixin, NavSectionMixin, VisibleProjectsMixin, OwnerContextMixin, DetailView
+):
+    permission_required = 'tracker.view_project'
     model = Project
     context_object_name = 'project'
     nav_section = 'projects'
+
+    def get_owner(self):
+        return self.object.owner
 
     def get_queryset(self):
         return super().get_queryset().select_related('dataset', 'owner')
@@ -171,13 +200,14 @@ class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, D
 # A function decorator can't go straight on a class. method_decorator() adapts it to a
 # method, and name='dispatch' wraps dispatch(), which every request goes through.
 @method_decorator(server_timing, name='dispatch')
-class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
+class RunListView(RoleRequiredMixin, NavSectionMixin, VisibleRunsMixin, ListView):
     """The user's own runs, filterable from the address (/runs/?dataset=digits&top=on).
 
     paginate_by splits the rows into pages and adds `page_obj` and `is_paginated` to the
     context. Pagination needs a stable order, which Run.Meta.ordering provides.
     """
 
+    permission_required = 'tracker.view_run'
     model = Run
     context_object_name = 'runs'
     paginate_by = 10
@@ -211,15 +241,21 @@ class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
         return context
 
 
-class RunDetailView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DetailView):
+class RunDetailView(
+    RoleRequiredMixin, NavSectionMixin, VisibleRunsMixin, OwnerContextMixin, DetailView
+):
+    permission_required = 'tracker.view_run'
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'
 
+    def get_owner(self):
+        return self.object.project.owner
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        # The user's other runs, offered in the "compare with" box.
-        others = Run.objects.for_user(self.request.user).exclude(pk=self.object.pk)
+        # The other runs the user can see, offered in the "compare with" box.
+        others = Run.objects.visible_to(self.request.user).exclude(pk=self.object.pk)
         context['compare_choices'] = others.select_related('project')
         return context
 
@@ -235,8 +271,10 @@ def _run_id_from(request, key):
 
 
 # Decorators run from the top down on the way in. login_required is first, so a visitor
-# who is not logged in is sent to the login page before anything else happens.
+# who is not logged in is sent to the login page before anything else happens. Then
+# permission_required answers a logged-in user without the permission with a 403.
 @login_required
+@permission_required('tracker.view_run', raise_exception=True)
 @require_GET
 @server_timing
 @redirect_on(IncompatibleRunsError, to='tracker:run_list')
@@ -249,7 +287,7 @@ def run_compare(request):
     - two runs that can't be compared raise IncompatibleRunsError, and @redirect_on turns
       it into a message on the previous page
     """
-    runs = Run.objects.for_user(request.user).select_related('project__dataset', 'ml_model')
+    runs = Run.objects.visible_to(request.user).select_related('project__dataset', 'ml_model')
     left = get_object_or_404(runs, pk=_run_id_from(request, 'a'))
     right = get_object_or_404(runs, pk=_run_id_from(request, 'b'))
     context = {
@@ -270,13 +308,14 @@ DEFAULT_RUN_VALUES = {
 }
 
 
-class ProjectCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):
+class ProjectCreateView(RoleRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):
     """Add a project.
 
-    LoginRequiredMixin is listed first so its login check runs before anything else, and
-    sends anonymous visitors to settings.LOGIN_URL.
+    RoleRequiredMixin is listed first so its checks run before anything else: anonymous
+    visitors go to settings.LOGIN_URL, and a Reviewer gets a 403.
     """
 
+    permission_required = 'tracker.add_project'
     model = Project
     form_class = ProjectForm
     nav_section = 'projects'
@@ -294,12 +333,13 @@ class ProjectCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin
         return super().form_valid(form)
 
 
-class RunCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):
+class RunCreateView(RoleRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):
     """Add a run, with sensible starting values.
 
     After a successful save, CreateView redirects to the new run's get_absolute_url().
     """
 
+    permission_required = 'tracker.add_run'
     model = Run
     form_class = RunForm
     nav_section = 'runs'
@@ -328,10 +368,11 @@ class RunCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, Cr
 
 
 class RunUpdateView(
-    LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, SuccessMessageMixin, UpdateView
+    RoleRequiredMixin, NavSectionMixin, OwnRunsMixin, SuccessMessageMixin, UpdateView
 ):
     """Edit a run. The form starts filled with the run's own values (its instance)."""
 
+    permission_required = 'tracker.change_run'
     model = Run
     form_class = RunForm
     nav_section = 'runs'
@@ -350,9 +391,10 @@ class RunUpdateView(
         return super().form_valid(form)
 
 
-class RunDeleteView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DeleteView):
+class RunDeleteView(RoleRequiredMixin, NavSectionMixin, OwnRunsMixin, DeleteView):
     """Ask for confirmation on GET, and delete on POST."""
 
+    permission_required = 'tracker.delete_run'
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'
@@ -363,21 +405,29 @@ class RunDeleteView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DeleteVie
         return super().form_valid(form)
 
 
-class TrainingJobCreateView(LoginRequiredMixin, NavSectionMixin, CreateView):
+class TrainingJobCreateView(RoleRequiredMixin, NavSectionMixin, CreateView):
     """Ask for a network to be trained in the background, on one of the user's projects."""
 
+    permission_required = 'tracker.add_trainingjob'
     model = TrainingJob
     form_class = TrainingJobForm
     nav_section = 'projects'
     initial = {'optimizer': Optimizer.ADAM, 'learning_rate': 0.001, 'max_epochs': 100}
 
-    def dispatch(self, request, *args, **kwargs):
-        # Someone else's project is a 404, like everywhere else. A visitor who is not logged
-        # in skips this, and LoginRequiredMixin's dispatch() sends them to log in.
-        if request.user.is_authenticated:
-            projects = Project.objects.for_user(request.user)
-            self.project = get_object_or_404(projects, pk=kwargs['pk'])
-        return super().dispatch(request, *args, **kwargs)
+    @cached_property
+    def project(self):
+        # Looked up after the login and permission checks (get() and post() run after
+        # dispatch()), so a Reviewer gets a 403, not a 404. Someone else's project is a 404.
+        projects = Project.objects.for_user(self.request.user)
+        return get_object_or_404(projects, pk=self.kwargs['pk'])
+
+    def get(self, request, *args, **kwargs):
+        self.project  # noqa: B018  (404 before the form is shown)
+        return super().get(request, *args, **kwargs)
+
+    def post(self, request, *args, **kwargs):
+        self.project  # noqa: B018
+        return super().post(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -396,14 +446,15 @@ class TrainingJobCreateView(LoginRequiredMixin, NavSectionMixin, CreateView):
         return response
 
 
-class TrainingJobDetailView(LoginRequiredMixin, NavSectionMixin, DetailView):
+class TrainingJobDetailView(RoleRequiredMixin, NavSectionMixin, DetailView):
     """A job's progress. The page reloads itself every few seconds until the job is done."""
 
+    permission_required = 'tracker.view_trainingjob'
     model = TrainingJob
     context_object_name = 'job'
     nav_section = 'projects'
 
     def get_queryset(self):
-        return TrainingJob.objects.for_user(self.request.user).select_related(
+        return TrainingJob.objects.visible_to(self.request.user).select_related(
             'project__dataset', 'ml_model', 'run'
         )

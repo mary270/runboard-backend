@@ -1,7 +1,8 @@
 """A small JSON API for scripts, authenticated with an API key.
 
-    GET  /api/runs/   the key owner's runs
-    POST /api/runs/   add a run (a JSON body, checked by the same rules as the form)
+    GET  /api/runs/   the runs the key's user can see (everyone's for a Reviewer or Admin)
+    POST /api/runs/   add a run (a JSON body, checked by the same rules as the form). It
+                      needs the add_run permission, so a Reviewer's key gets a 403
 
 The ApiKeyAuthenticationMiddleware has already set request.user from the key by the time
 these views run.
@@ -47,9 +48,14 @@ def run_to_dict(run, request):
 @api_key_required
 @require_http_methods(['GET', 'POST'])
 def runs_api(request):
+    # The key acts as its user, with that user's role. A Reviewer's key can read, not write.
+    needed = 'tracker.view_run' if request.method == 'GET' else 'tracker.add_run'
+    if not request.user.has_perm(needed):
+        return JsonResponse({'error': f'Your role does not allow this ({needed}).'}, status=403)
+
     if request.method == 'GET':
         runs = (
-            Run.objects.for_user(request.user)
+            Run.objects.visible_to(request.user)
             .select_related('project__dataset', 'ml_model')
             .prefetch_related('tags')[:RUN_LIST_LIMIT]
         )

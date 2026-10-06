@@ -1,5 +1,6 @@
 {# A partial: the table of runs, used on the dataset, project, and runs pages. #}
 {# Optional values: mark_best marks the first row as the best run, show_project adds a Project column. #}
+{# A Reviewer or Admin sees everyone's runs, so for them the table also says whose each run is. #}
 {% load runboard %}
 <div class="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
   <table class="w-full whitespace-nowrap text-left text-sm">
@@ -7,6 +8,7 @@
       <tr>
         <th scope="col" class="px-3 py-2 font-medium">Run</th>
         {% if show_project %}<th scope="col" class="px-3 py-2 font-medium">Project</th>{% endif %}
+        {% if perms.tracker.view_all_runs %}<th scope="col" class="px-3 py-2 font-medium">Owner</th>{% endif %}
         <th scope="col" class="px-3 py-2 font-medium">Model</th>
         <th scope="col" class="px-3 py-2 font-medium">Optimizer</th>
         <th scope="col" class="px-3 py-2 font-medium">LR</th>
@@ -30,6 +32,7 @@
             {% endfor %}
           </td>
           {% if show_project %}<td class="px-3 py-2">{{ run.project.name }}</td>{% endif %}
+          {% if perms.tracker.view_all_runs %}<td class="px-3 py-2">{{ run.project.owner.username }}</td>{% endif %}
           <td class="px-3 py-2">{{ run.ml_model.name }}</td>
           {# get_optimizer_display is added by Django for any field with choices. #}
           <td class="px-3 py-2">{{ run.get_optimizer_display }}</td>

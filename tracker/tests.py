@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import re
 import time
 from datetime import timedelta
@@ -35,6 +36,7 @@ from django.test import (
 )
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
+from kombu import pools as kombu_pools
 
 from accounts.models import ApiKey
 from config.celery import app as celery_app
@@ -3330,14 +3332,26 @@ def change_celery_settings(**values):
     """Change Celery settings, and return a function that puts the old values back.
 
     The Celery app read its settings from Django with the CELERY_ namespace, so it keeps
-    them under their Django names: CELERY_TASK_ALWAYS_EAGER, not task_always_eager.
+    them under their Django names (CELERY_TASK_ALWAYS_EAGER). Once a setting has been read,
+    Celery may also hold it under its own name (task_always_eager), so both are changed.
+    Otherwise a broker set in .env would win over the one a test asks for.
     """
-    previous = {name: celery_app.conf[name] for name in values}
-    celery_app.conf.update(values)
+    both = {}
+    for name, value in values.items():
+        both[name] = value
+        both[name.removeprefix('CELERY_').lower()] = value
+    previous = {name: celery_app.conf.get(name) for name in both}
+    celery_app.conf.update(both)
+    # Celery reads the CELERY_BROKER_URL environment variable before its own settings.
+    env_patch = patch.dict(os.environ)
+    env_patch.start()
+    if 'CELERY_BROKER_URL' in values:
+        os.environ['CELERY_BROKER_URL'] = values['CELERY_BROKER_URL']
     drop_celery_connections()
 
     def restore():
         celery_app.conf.update(previous)
+        env_patch.stop()
         drop_celery_connections()
 
     return restore
@@ -3346,11 +3360,12 @@ def change_celery_settings(**values):
 def drop_celery_connections():
     """Close the pooled broker connections, so the next one uses the current broker setting.
 
-    The pools are private attributes. Celery makes new ones the next time it needs them.
+    kombu keeps the pools in a registry shared by the whole process, so closing one pool
+    alone leaves a closed pool for the next caller. pools.reset() closes and forgets them
+    all. The app's own references are private attributes; Celery makes new ones when needed.
     """
-    if celery_app._pool is not None:
-        celery_app._pool.force_close_all()
-        celery_app._pool = None
+    kombu_pools.reset()
+    celery_app._pool = None
     celery_app.amqp._producer_pool = None
 
 
@@ -3689,7 +3704,12 @@ class CeleryWorkerTests(TransactionTestCase):
 
 class CelerySettingsTests(SimpleTestCase):
     def test_redis_is_the_default_broker(self):
-        self.assertEqual(settings.CELERY_BROKER_URL, 'redis://localhost:6379/0')
+        # The test checks the default, not the setting: .env may choose another broker.
+        from config import settings as project_settings
+
+        self.assertEqual(project_settings.DEFAULT_CELERY_BROKER_URL, 'redis://localhost:6379/0')
+        expected = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
+        self.assertEqual(settings.CELERY_BROKER_URL, expected)
 
     def test_tasks_are_found_and_beat_has_a_nightly_job(self):
         self.assertIn('tracker.tasks.train_run', celery_app.tasks)

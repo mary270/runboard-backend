@@ -175,7 +175,8 @@ MAILERS = {
 # default. RabbitMQ works too: amqp://guest:guest@localhost:5672//
 # The task outcome is stored on TrainingJob, so no result backend is needed.
 
-CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
+DEFAULT_CELERY_BROKER_URL = 'redis://localhost:6379/0'
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', DEFAULT_CELERY_BROKER_URL)
 
 # A broker that is just two folders, for trying the worker without installing Redis:
 # set CELERY_BROKER_URL=filesystem:// in .env.

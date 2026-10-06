@@ -3617,6 +3617,10 @@ class TrainingJobViewTests(LoggedInTestCase):
 
         self.assertContains(response, self.url)
         self.assertContains(response, job.get_absolute_url())
+        # The list is in the page body, not in the <title>.
+        title, body = response.content.decode().split('</title>', 1)
+        self.assertNotIn('Recent training jobs', title)
+        self.assertIn('Recent training jobs', body)
 
 
 class EagerTrainingTests(LoggedInTestCase):

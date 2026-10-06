@@ -7,6 +7,7 @@ The Django backend for [RunBoard](https://github.com/mary270/runboard), my ML ex
 - **Real results only.** Every run comes from a real scikit-learn neural network trained on a real dataset (breast cancer diagnosis and handwritten digits), measured on test data it never saw.
 - **Accounts.** Sign up, log in, edit a profile. Each user only sees their own projects and runs.
 - **Roles.** Researchers work on their own data, Reviewers (such as a supervisor) read everyone's without changing anything, and Admins manage the users.
+- **Robust.** Rate limits on logins, sign-ups, and the API, logs of what matters, training jobs that can't get stuck, a health check, and production settings checked in CI.
 - **Projects and runs.** Group runs by dataset, add, edit, and delete runs, filter them, see the top runs, and compare two runs side by side.
 - **Background training.** Choose a network and train it in the background with Celery. The job page shows the progress, and the result is saved as a run.
 - **An API for scripts.** Create an API key on your profile, and a training script on another computer can send its results (`scripts/post_run.py`).
@@ -22,6 +23,7 @@ The Django backend for [RunBoard](https://github.com/mary270/runboard), my ML ex
 - [Django concepts used](#django-concepts-used): every concept, and the files that show it
 - [The database](#the-database)
 - [The real data](#the-real-data)
+- [Robustness](#robustness)
 - [Tests](#tests)
 - [Linting and CI](#linting-and-ci)
 - [What I would change for production](#what-i-would-change-for-production)
@@ -99,6 +101,10 @@ The defaults work for local development with no extra setup. To override them, c
 | `CELERY_BROKER_URL` | Where Celery's queue is: Redis, RabbitMQ (`amqp://...`), or `filesystem://` | `redis://localhost:6379/0` |
 | `CELERY_TASK_ALWAYS_EAGER` | `true` runs background tasks inside the request, with no worker | `false` |
 | `RUNBOARD_API_KEY` | Read by `scripts/post_run.py`, not by the server: your API key | None |
+| `LOG_LEVEL` | How much is logged: `DEBUG`, `INFO`, `WARNING`, or `ERROR` | `INFO` |
+| `TRAINING_TIME_LIMIT` | The longest a training job may run, in seconds | `600` |
+| `TRAINING_QUEUE_TIMEOUT` | How long a job may wait for a worker, in seconds | `3600` |
+| `DJANGO_SECURE_SSL_REDIRECT`, `DJANGO_HSTS_SECONDS`, `DJANGO_HSTS_PRELOAD` | https settings, used only when `DJANGO_DEBUG` is false | `true`, `3600`, `false` |
 
 ### Commands
 
@@ -112,7 +118,7 @@ The defaults work for local development with no extra setup. To override them, c
 | `python manage.py set_role <username> <researcher, reviewer, or admin>` | Gives a user a role (see "Roles") |
 | `python manage.py refresh_summaries` | Recalculates every project's run count and best accuracy, and fixes the wrong ones |
 | `celery -A config worker --pool=solo --loglevel=info` | Starts a Celery worker, which runs the background training jobs (see "Background training with Celery") |
-| `celery -A config beat` | Starts Celery beat, which sends the scheduled tasks |
+| `celery -A config beat` | Starts Celery beat, which sends the scheduled tasks (the nightly summary repair, and the stuck-job check every 10 minutes) |
 | `python manage.py sqlmigrate tracker 0001` | Prints the SQL a migration will run |
 | `python manage.py test` | Runs the tests |
 | `python manage.py check` | Checks the project for configuration problems |
@@ -122,8 +128,8 @@ The defaults work for local development with no extra setup. To override them, c
 ## Project structure
 
 ```
-config/        The Django project: settings, root URLs, WSGI and ASGI entry points, and the
-               Celery app (config/celery.py)
+config/        The Django project: settings, root URLs, WSGI and ASGI entry points, the
+               Celery app (config/celery.py), and the rate limiter (config/ratelimit.py)
 accounts/      App for users: the custom user model, the login, logout, and sign-up pages,
                API keys, and the API key middleware (accounts/middleware.py)
   roles.py             The roles (Researcher, Reviewer, Admin) and their permissions
@@ -138,14 +144,15 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   comparison.py        Comparing two runs side by side
   api.py               The JSON API for scripts (/api/runs/)
   training.py          Training a network on a real dataset (used by train_runs and the task)
-  tasks.py             Celery tasks: background training, and the nightly summary repair
+  tasks.py             Celery tasks: background training, the nightly summary repair, and the
+                       stuck-job check
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
   management/commands/refresh_summaries.py   Repairs every project's stored summary
   signals.py           Keeps each project's run count and best accuracy up to date
   validators.py        Field validators for runs
   tests.py             The tracker's tests
-templates/     Project-wide templates: base layout, navigation, the 400, 404, and 500 pages, and the
+templates/     Project-wide templates: base layout, navigation, the 400, 403, 404, 429, and 500 pages, and the
                form field partial
 static/        Project-wide static files (favicon)
 scripts/       post_run.py: trains a network and sends the result with an API key
@@ -154,7 +161,7 @@ manage.py      Command-line tool for every Django command
 
 ## How it was built
 
-The backend was built in 17 small pull requests, one topic each. They are **stacked**: each PR is based on the one before it, so each shows only its own changes, and they are reviewed in order. Every PR has a description, a "How to test" section, and screenshots, and CI checks each one.
+The backend was built in 18 small pull requests, one topic each. They are **stacked**: each PR is based on the one before it, so each shows only its own changes, and they are reviewed in order. Every PR has a description, a "How to test" section, and screenshots, and CI checks each one.
 
 | PR | Title | Topics |
 |---|---|---|
@@ -175,6 +182,7 @@ The backend was built in 17 small pull requests, one topic each. They are **stac
 | [#15](https://github.com/mary270/runboard-backend/pull/15) | Train networks in the background with Celery and Redis | Celery, Redis, tasks, `on_commit()`, beat, testing a worker |
 | [#16](https://github.com/mary270/runboard-backend/pull/16) | Complete the README | This README: the topic map, the PR list, tests, and production notes |
 | [#17](https://github.com/mary270/runboard-backend/pull/17) | Add roles: Researcher, Reviewer, and Admin | Groups and permissions, a custom permission, `PermissionRequiredMixin`, `perms` in templates, 403 vs 404, `post_migrate` |
+| [#18](https://github.com/mary270/runboard-backend/pull/18) | Make the app robust end to end | Rate limits with the cache, logging, Celery time limits and a stuck-job sweeper, an atomic claim, the health check, production settings, an end-to-end test |
 
 ### Where each topic of the assignment is
 
@@ -201,6 +209,7 @@ The backend was built in 17 small pull requests, one topic each. They are **stac
 | `select_related`, `prefetch_related` | [#14](https://github.com/mary270/runboard-backend/pull/14) | `RunQuerySet.with_related()` |
 | Redis, RabbitMQ, and Celery | [#15](https://github.com/mary270/runboard-backend/pull/15) | `config/celery.py`, `tracker/tasks.py` |
 | Roles and permissions | [#17](https://github.com/mary270/runboard-backend/pull/17) | `accounts/roles.py`, `RoleRequiredMixin` in `tracker/views.py`, [Roles](#roles) |
+| Robust end to end | [#18](https://github.com/mary270/runboard-backend/pull/18) | `config/ratelimit.py`, `LOGGING` in `config/settings.py`, `fail_stuck_jobs` in `tracker/tasks.py`, `tracker/test_end_to_end.py`, [Robustness](#robustness) |
 | Linting | [#1](https://github.com/mary270/runboard-backend/pull/1) | `pyproject.toml`, `.github/workflows/` |
 
 Each topic also has its own section below, under "Django concepts used", with the reasons for the choices I made.
@@ -261,6 +270,14 @@ Each topic also has its own section below, under "Django concepts used", with th
 | A 403 page (`PermissionDenied`) next to the 404 | `templates/403.html` |
 | Creating groups with `post_migrate`, and giving existing rows a role with `RunPython` | `accounts/apps.py`, `accounts/migrations/0004_give_existing_users_a_role.py` |
 | A `post_save` signal on the user model | `accounts/signals.py` |
+| The cache framework (`CACHES`, `caches[...]`, `add()`, `incr()`), used for rate limits | `config/ratelimit.py`, `config/settings.py` |
+| A view decorator that answers early (429 with `Retry-After`) | `rate_limit` in `config/ratelimit.py` |
+| `LOGGING` with `dictConfig`, named loggers, and `assertLogs()` | `config/settings.py`, `tracker/test_robustness.py` |
+| The auth signals `user_logged_in` and `user_login_failed` | `accounts/signals.py` |
+| An atomic claim with `filter().update()` instead of read-then-save | `train_run` in `tracker/tasks.py` |
+| Celery time limits (`soft_time_limit`, `SoftTimeLimitExceeded`) and a periodic sweeper | `tracker/tasks.py`, `CELERY_BEAT_SCHEDULE` |
+| Production settings, `ImproperlyConfigured`, `check --deploy`, `SILENCED_SYSTEM_CHECKS` | `config/settings.py`, `.github/workflows/ci.yml` |
+| `override_settings`, `RequestFactory`, and running `manage.py` in a subprocess in a test | `tracker/test_robustness.py` |
 | A form partial and a mixin shared by two apps | `templates/_form_field.html`, `config/forms.py` |
 | Extending a custom user model with fields, and overriding a built-in method (`get_short_name()`) | `accounts/models.py` |
 | Extending `UserAdmin` with extra fieldsets | `accounts/admin.py` |
@@ -327,7 +344,7 @@ Each topic also has its own section below, under "Django concepts used", with th
 | `/runs/new/` | `RunCreateView` (`CreateView`) | Add a run, with starting values. Needs login |
 | `/runs/<id>/edit/` | `RunUpdateView` (`UpdateView`) | Edit your own run. Needs login |
 | `/runs/<id>/delete/` | `RunDeleteView` (`DeleteView`) | Confirm, then delete your own run. Needs login |
-| `/health/` | `HealthView` (`View`) | `{"status": "ok"}` as JSON |
+| `/health/` | `HealthView` (`View`) | `{"status": "ok", "database": "ok"}` as JSON, or a 503 if the database can't be reached |
 | `/accounts/login/` | `LoginView` | Log in |
 | `/accounts/logout/` | `LogoutView` | Log out (POST only) |
 | `/accounts/signup/` | `SignUpView` (`CreateView`) | Create an account |
@@ -755,13 +772,66 @@ Some things I noticed while looking at the results, so they are not a surprise:
 
 The command uses `update_or_create()` for the datasets, `get_or_create()` for projects, models, and tags, and saves each dataset's new runs with one `bulk_create()` (see "Advanced queries").
 
+## Robustness
+
+The features above work when everything goes right. This part is about when it doesn't: too many requests, a worker that dies, a database that's down, or a server set up carelessly.
+
+### Rate limits
+
+`config/ratelimit.py` is a view decorator that counts each client's requests in Django's **cache**, and answers a **429 Too Many Requests** with a `Retry-After` header once they go over:
+
+| Limit | Counted per | Default | Stops |
+|---|---|---|---|
+| `login` | address | 10 attempts in 5 minutes | Guessing passwords |
+| `signup` | address | 5 accounts an hour | Creating accounts in a loop |
+| `api` | API key | 120 requests a minute | A broken script flooding the API |
+
+Only POSTs count for the login and sign-up pages: looking at the form is free. The limit is checked before the password, so a correct password doesn't get through once the limit is reached. The numbers are in `RATE_LIMITS` in the settings. The cache is `LocMemCache`, which is enough for one server process; several processes would share one count in Redis. The tests switch the limits off (`TESTING` in the settings), and the rate limit tests switch them back on with `override_settings`.
+
+### Logging
+
+`LOGGING` in the settings sends the project's messages to the console, one line each: time, level, where it came from, and what happened. `LOG_LEVEL` in `.env` chooses how much. What is logged:
+
+- logins, and failed logins (the username and address, never the password)
+- refused API keys (only the first 10 characters, never a usable key)
+- rate limits reached
+- training jobs queued, started, succeeded, failed, and stopped
+- the health check failing to reach the database
+
+Django's own `django.request` logger already logs every 4xx and 5xx answer. During the tests the messages are dropped, and the tests that check one use `assertLogs()`.
+
+### Training jobs that can't get stuck
+
+- **Claiming a job is one `UPDATE`** that only matches while the job is still queued: `filter(status=QUEUED).update(status=RUNNING)`. If a message arrives twice, or two workers get it at once, only one of them changes a row and trains. Reading the job and then saving it could let both start.
+- **A time limit**: the task has `soft_time_limit` (10 minutes by default, `TRAINING_TIME_LIMIT`). Past it, Celery raises `SoftTimeLimitExceeded` inside the task, which records "Training took longer than 600 seconds" on the job. `time_limit` is the hard stop, 30 seconds later.
+- **A sweeper**: Celery can only enforce time limits with its default pool, not with `--pool=solo` on Windows, and a worker can also just die. So `fail_stuck_jobs`, run by beat every 10 minutes, fails jobs that have been running past the limit or queued for over an hour (`TRAINING_QUEUE_TIMEOUT`), with a reason on the page.
+- A job deleted before a worker gets to it is skipped, instead of crashing the worker.
+
+### Health check
+
+`/health/` also runs `SELECT 1`. If the database can't be reached it answers **503** with `{"status": "error", "database": "unreachable"}`, so a monitor or a load balancer knows.
+
+### Production settings
+
+With `DJANGO_DEBUG=false` the site is treated as public:
+
+- It **refuses to start** with the development secret key, the `change-me` placeholder from `.env.example`, or any key under 50 characters, with a message that says how to make one.
+- It redirects http to https, sends cookies only over https, and sends HSTS (an hour by default, `DJANGO_HSTS_SECONDS`; joining the browsers' preload list is left as a decision for later).
+- Emails are sent over SMTP instead of being printed.
+
+CI runs `python manage.py check --deploy --fail-level WARNING` with production settings, so any missing security setting fails the build. A test does the same in a separate process, and checks that the insecure keys are refused.
+
+### End to end
+
+`tracker/test_end_to_end.py` walks through the site the way people use it, each step using what the step before created. Someone signs up, creates a project, types in a run, trains one in the background, and compares the two. They create an API key, and a "script" sends a run with it. Another researcher can't see any of it. A supervisor made Reviewer with `set_role` sees everything and can't delete. The owner deletes a run, and logs out.
+
 ## Tests
 
 ```bash
 python manage.py test
 ```
 
-There are 470 tests, in `accounts/tests.py`, `accounts/test_roles.py`, and `tracker/tests.py`. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
+There are 498 tests, in `accounts/tests.py`, `accounts/test_roles.py`, `tracker/tests.py`, `tracker/test_robustness.py`, and `tracker/test_end_to_end.py`. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
 
 What they cover, besides each page and form:
 
@@ -771,6 +841,8 @@ What they cover, besides each page and form:
 - **Both data migrations**, run forwards on a test database with `MigrationExecutor`
 - **Query counts**: each list page makes the same number of queries with 2 rows as with 8
 - **The real thing where it matters**: `scripts/post_run.py` against a live server (`LiveServerTestCase`), and a real Celery worker taking a job from a queue
+- **Robustness**: each rate limit, what is logged (and what never is), the time limit, the stuck-job sweeper, the health check, and the production settings in a separate process
+- **The whole journey**, in one end-to-end test
 
 ## Linting and CI
 
@@ -782,14 +854,15 @@ A GitHub Actions workflow runs on every pull request, including stacked PRs:
 2. `ruff format --check .`
 3. `python manage.py check`
 4. `python manage.py makemigrations --check --dry-run` (fails if a model changed without a migration)
-5. `python manage.py test`
+5. `python manage.py check --deploy --fail-level WARNING`, with production settings
+6. `python manage.py test`
 
 ## What I would change for production
 
 This is a learning project that runs on my laptop. To put it online I would:
 
 - Use **PostgreSQL** instead of SQLite (only `DATABASES` changes, thanks to the ORM), and run `migrate` as part of each deploy
-- Set `DJANGO_DEBUG=false`, a real `DJANGO_SECRET_KEY`, and `DJANGO_ALLOWED_HOSTS`, and serve it with **Gunicorn** behind a web server, with HTTPS
+- Set `DJANGO_DEBUG=false`, a real `DJANGO_SECRET_KEY`, and `DJANGO_ALLOWED_HOSTS` (the https settings then switch on by themselves), and serve it with **Gunicorn** behind a web server, with HTTPS
 - **Compile Tailwind** ahead of time instead of loading it from a CDN, and serve static files with WhiteNoise or the web server
-- Run **Redis** and the **Celery worker and beat** as services that restart on their own, and give the training task a time limit
-- Rate-limit the API, and log in a format a monitoring tool can read
+- Run **Redis** and the **Celery worker and beat** as services that restart on their own, and use Redis as the cache too, so the rate limits are shared by every server process
+- Send the logs to a log service, in JSON so it can search them, and set up an SMTP account for the emails

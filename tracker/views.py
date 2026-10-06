@@ -10,13 +10,14 @@ template tracker/run_list.html, DetailView for tracker/run_detail.html, CreateVi
 UpdateView for tracker/run_form.html, and DeleteView for tracker/run_confirm_delete.html.
 """
 
+import logging
 from functools import cached_property
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.contrib.messages.views import SuccessMessageMixin
-from django.db import transaction
+from django.db import DatabaseError, connection, transaction
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse_lazy
@@ -39,6 +40,8 @@ from .exceptions import IncompatibleRunsError, InvalidComparisonRequest
 from .forms import ProjectForm, RunFilterForm, RunForm, TrainingJobForm
 from .models import TOP_ACCURACY, Dataset, Optimizer, Project, Run, TrainingJob
 from .tasks import start_training
+
+logger = logging.getLogger(__name__)
 
 
 class NavSectionMixin:
@@ -127,12 +130,21 @@ class HealthView(View):
 
     A plain View has no template or model. Django calls the method that matches the
     request, so only get() and head() are answered and anything else gets a 405.
+
+    It also asks the database a trivial question. A site that answers but can't reach its
+    database is not healthy, so that is a 503, which tells a monitor or load balancer.
     """
 
     http_method_names = ['get', 'head']
 
     def get(self, request, *args, **kwargs):
-        return JsonResponse({'status': 'ok'})
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT 1')
+        except DatabaseError:
+            logger.exception('The health check could not reach the database.')
+            return JsonResponse({'status': 'error', 'database': 'unreachable'}, status=503)
+        return JsonResponse({'status': 'ok', 'database': 'ok'})
 
 
 class DatasetListView(NavSectionMixin, ListView):
@@ -442,6 +454,7 @@ class TrainingJobCreateView(RoleRequiredMixin, NavSectionMixin, CreateView):
         # worker could otherwise look for the job before it exists. Outside one, on_commit()
         # runs the function straight away.
         transaction.on_commit(lambda: start_training(job_id))
+        logger.info('%s queued training job %s.', self.request.user.username, job_id)
         messages.success(self.request, 'Training started in the background.')
         return response
 

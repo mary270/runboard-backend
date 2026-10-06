@@ -15,6 +15,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from accounts.decorators import api_key_required
+from config.ratelimit import api_key_id, rate_limit
 
 from .forms import RunApiForm
 from .models import Run
@@ -46,6 +47,7 @@ def run_to_dict(run, request):
 # requests that come with just a browser session.
 @csrf_exempt
 @api_key_required
+@rate_limit('api', key=api_key_id)
 @require_http_methods(['GET', 'POST'])
 def runs_api(request):
     # The key acts as its user, with that user's role. A Reviewer's key can read, not write.

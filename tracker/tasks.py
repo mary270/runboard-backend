@@ -5,9 +5,12 @@ through Redis as JSON, and the worker loads fresh data from the database itself.
 """
 
 import logging
+from datetime import timedelta
 from io import StringIO
 
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
+from django.conf import settings
 from django.core.management import call_command
 from django.utils import timezone
 
@@ -17,22 +20,40 @@ from .models import Run, TrainingJob
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True)
+# soft_time_limit raises SoftTimeLimitExceeded inside the task, which is caught below and
+# recorded. time_limit is the hard stop, a little later, in case the task doesn't stop.
+# Celery can only enforce them with the prefork pool (Linux, macOS), not with --pool=solo
+# on Windows, so fail_stuck_jobs() also checks for jobs running too long.
+@shared_task(
+    bind=True,
+    soft_time_limit=settings.TRAINING_TIME_LIMIT,
+    time_limit=settings.TRAINING_TIME_LIMIT + 30,
+)
 def train_run(self, job_id):
     """Train the network a TrainingJob asks for, save it as a Run, and record the outcome.
 
     bind=True passes the task itself as `self`, which gives its id (self.request.id).
     """
-    job = TrainingJob.objects.select_related('project__dataset', 'ml_model').get(pk=job_id)
-    # A message can be delivered twice. Only a queued job is started, so it runs once.
-    if job.status != TrainingJob.Status.QUEUED:
+    # Claim the job: one UPDATE that only matches while the job is still queued. If a
+    # message is delivered twice, or two workers get it at once, only one UPDATE changes a
+    # row. A read and then a save could let both start the same job.
+    claimed = TrainingJob.objects.filter(pk=job_id, status=TrainingJob.Status.QUEUED).update(
+        status=TrainingJob.Status.RUNNING,
+        task_id=self.request.id or '',
+        started_at=timezone.now(),
+        updated_at=timezone.now(),
+    )
+    job = (
+        TrainingJob.objects.select_related('project__dataset', 'ml_model').filter(pk=job_id).first()
+    )
+    if job is None:
+        # Deleted (with its project) before the worker got to it.
+        logger.warning('Job %s no longer exists. Skipping it.', job_id)
+        return 'missing'
+    if not claimed:
         logger.info('Job %s is %s, not queued. Skipping it.', job.pk, job.status)
         return job.status
-
-    job.status = TrainingJob.Status.RUNNING
-    job.task_id = self.request.id or ''
-    job.started_at = timezone.now()
-    job.save(update_fields=['status', 'task_id', 'started_at', 'updated_at'])
+    logger.info('Job %s started: %s on %s.', job.pk, job.ml_model, job.project.dataset)
 
     try:
         data_split = training.split(training.load(job.project.dataset.slug))
@@ -52,6 +73,15 @@ def train_run(self, job_id):
             loss=result.loss,
             notes=f'Trained in the background by job {job.pk} (Celery task {job.task_id}).',
         )
+    except SoftTimeLimitExceeded:
+        logger.warning(
+            'Job %s took longer than %s s and was stopped.', job.pk, settings.TRAINING_TIME_LIMIT
+        )
+        job.status = TrainingJob.Status.FAILED
+        job.error = (
+            f'Training took longer than {settings.TRAINING_TIME_LIMIT} seconds and was stopped. '
+            'Try fewer epochs or a smaller network.'
+        )
     except Exception as error:
         # Any failure is recorded on the job, so the page can show it instead of waiting
         # for ever. logger.exception() also writes the traceback to the worker's log.
@@ -59,6 +89,7 @@ def train_run(self, job_id):
         job.status = TrainingJob.Status.FAILED
         job.error = str(error) or error.__class__.__name__
     else:
+        logger.info('Job %s succeeded: %s at %.1f%%.', job.pk, run.name, run.accuracy)
         job.status = TrainingJob.Status.SUCCEEDED
         job.run = run
     job.finished_at = timezone.now()
@@ -72,6 +103,41 @@ def refresh_all_summaries():
     out = StringIO()
     call_command('refresh_summaries', stdout=out)
     return out.getvalue().strip()
+
+
+@shared_task
+def fail_stuck_jobs():
+    """Fail jobs that will never finish on their own. Celery beat runs this every 10 minutes.
+
+    - Running for longer than the time limit (plus a minute): the worker died, or the time
+      limit couldn't be enforced (Windows).
+    - Queued for longer than TRAINING_QUEUE_TIMEOUT: no worker is taking jobs.
+
+    Without this, their pages would say "Running" or "Queued" for ever.
+    """
+    now = timezone.now()
+    jobs = TrainingJob.objects
+    running = jobs.filter(
+        status=TrainingJob.Status.RUNNING,
+        started_at__lt=now - timedelta(seconds=settings.TRAINING_TIME_LIMIT + 60),
+    ).update(
+        status=TrainingJob.Status.FAILED,
+        error='The job stopped responding while training (the worker may have stopped).',
+        finished_at=now,
+        updated_at=now,
+    )
+    queued = jobs.filter(
+        status=TrainingJob.Status.QUEUED,
+        created_at__lt=now - timedelta(seconds=settings.TRAINING_QUEUE_TIMEOUT),
+    ).update(
+        status=TrainingJob.Status.FAILED,
+        error='No worker picked the job up. Start a Celery worker and try again.',
+        finished_at=now,
+        updated_at=now,
+    )
+    if running or queued:
+        logger.warning('Failed %s stuck running and %s stuck queued job(s).', running, queued)
+    return {'running': running, 'queued': queued}
 
 
 def start_training(job_id):

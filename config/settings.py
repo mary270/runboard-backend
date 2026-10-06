@@ -11,9 +11,11 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 
 from celery.schedules import crontab
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -33,6 +35,20 @@ SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'django-insecure-local-developm
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DJANGO_DEBUG', 'true').lower() == 'true'
+
+# True while `python manage.py test` runs. Used below to keep the test output quiet and to
+# switch the rate limits off (the tests for them switch them back on).
+TESTING = sys.argv[1:2] == ['test']
+
+# Without DEBUG the site is treated as public, so it refuses to start with a key that is
+# published in this repository.
+INSECURE_SECRET_KEYS = {'django-insecure-local-development-only', 'change-me'}
+if not DEBUG and (SECRET_KEY in INSECURE_SECRET_KEYS or len(SECRET_KEY) < 50):
+    raise ImproperlyConfigured(
+        'Set DJANGO_SECRET_KEY to a long random value (at least 50 characters) when '
+        'DJANGO_DEBUG is false. One way: '
+        'python -c "import secrets; print(secrets.token_urlsafe(50))"'
+    )
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -161,9 +177,92 @@ STATICFILES_DIRS = [BASE_DIR / 'static']
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
+# In development emails are printed in the terminal. Without DEBUG they are really sent,
+# over SMTP (the host and the login come from the server's settings).
 MAILERS = {
     'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+        'BACKEND': (
+            'django.core.mail.backends.console.EmailBackend'
+            if DEBUG
+            else 'django.core.mail.backends.smtp.EmailBackend'
+        ),
+    },
+}
+
+
+# Security for a public site
+# Only when DEBUG is off: on a laptop the site runs over plain http.
+# `python manage.py check --deploy` lists anything still missing.
+# https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
+
+if not DEBUG:
+    # Send http to https, and only send the session and CSRF cookies over https.
+    SECURE_SSL_REDIRECT = os.environ.get('DJANGO_SECURE_SSL_REDIRECT', 'true').lower() == 'true'
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    # HSTS tells browsers to use https only, for this many seconds. Start small: a browser
+    # that has seen it refuses http until it runs out.
+    SECURE_HSTS_SECONDS = int(os.environ.get('DJANGO_HSTS_SECONDS', '3600'))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = os.environ.get('DJANGO_HSTS_PRELOAD', 'false').lower() == 'true'
+    # Joining the browsers' preload list is hard to undo, so it is a decision for later.
+    # Until then, the warning about it is silenced on purpose.
+    if not SECURE_HSTS_PRELOAD:
+        SILENCED_SYSTEM_CHECKS = ['security.W021']
+
+
+# Cache
+# The rate limits count requests here. LocMemCache keeps the counts in each process's
+# memory, which is enough for one server process. With several, use Redis so they share
+# one count: {'BACKEND': 'django.core.cache.backends.redis.RedisCache', 'LOCATION': ...}
+# https://docs.djangoproject.com/en/6.1/topics/cache/
+
+CACHES = {
+    'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'},
+    'ratelimit': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'ratelimit',
+    },
+}
+
+# (requests, seconds) per client. See config/ratelimit.py.
+RATE_LIMITS = {
+    'login': (10, 300),  # login attempts per address, per 5 minutes
+    'signup': (5, 3600),  # new accounts per address, per hour
+    'api': (120, 60),  # API requests per key, per minute
+}
+if TESTING:
+    RATE_LIMITS = {}
+
+
+# Logging
+# Every message goes to the console (the terminal, or the server's log collector) as one
+# line: time, level, where it came from, and the message. LOG_LEVEL=DEBUG shows more,
+# WARNING less.
+# https://docs.djangoproject.com/en/6.1/topics/logging/
+
+LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
+LOGGING = {
+    'version': 1,
+    # Keep Django's own loggers (django.request logs every 4xx and 5xx answer).
+    'disable_existing_loggers': False,
+    'formatters': {
+        'line': {
+            'format': '{asctime} {levelname:<7} {name}: {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            # During the tests the messages are dropped. Tests that check a message use
+            # assertLogs(), which listens to the logger itself.
+            'class': 'logging.NullHandler' if TESTING else 'logging.StreamHandler',
+            'formatter': 'line',
+        },
+    },
+    'loggers': {
+        name: {'handlers': ['console'], 'level': LOG_LEVEL, 'propagate': False}
+        for name in ('accounts', 'tracker', 'config')
     },
 }
 
@@ -199,10 +298,20 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TIMEZONE = TIME_ZONE
 
+# The longest a training job may take, in seconds. Past it the job fails with a reason,
+# instead of keeping a worker busy for ever.
+TRAINING_TIME_LIMIT = int(os.environ.get('TRAINING_TIME_LIMIT', '600'))
+# A job still queued after this long is failed by fail_stuck_jobs: no worker took it.
+TRAINING_QUEUE_TIMEOUT = int(os.environ.get('TRAINING_QUEUE_TIMEOUT', '3600'))
+
 # Celery beat sends tasks on a schedule. Run it with: celery -A config beat
 CELERY_BEAT_SCHEDULE = {
     'refresh-project-summaries-every-night': {
         'task': 'tracker.tasks.refresh_all_summaries',
         'schedule': crontab(hour=3, minute=0),
+    },
+    'fail-stuck-training-jobs': {
+        'task': 'tracker.tasks.fail_stuck_jobs',
+        'schedule': crontab(minute='*/10'),
     },
 }

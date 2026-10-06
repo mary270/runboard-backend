@@ -10,12 +10,15 @@ from django.views import View
 from django.views.decorators.cache import never_cache
 from django.views.generic import CreateView, DetailView, FormView, UpdateView
 
+from config.ratelimit import client_ip, rate_limit
 from tracker.models import Run
 
 from .forms import ApiKeyForm, LoginForm, ProfileForm, SignUpForm
 from .models import ApiKey, User
 
 
+# Only POSTs count: looking at the form is free, trying a password is not.
+@method_decorator(rate_limit('login', key=client_ip, methods=['POST']), name='dispatch')
 class LoginView(SuccessMessageMixin, auth_views.LoginView):
     """Show the login form and log the user in.
 
@@ -40,6 +43,7 @@ class LogoutView(auth_views.LogoutView):
         return response
 
 
+@method_decorator(rate_limit('signup', key=client_ip, methods=['POST']), name='dispatch')
 class SignUpView(CreateView):
     """Create an account, then log the new user in straight away."""
 

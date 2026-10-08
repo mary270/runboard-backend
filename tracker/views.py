@@ -41,6 +41,17 @@ from .models import TOP_ACCURACY, Dataset, Optimizer, Project, Run, TrainingJob
 from .tasks import start_training
 
 
+class ReadOnlyMixin:
+    """Only answer GET and HEAD: the class-based version of @require_safe.
+
+    View.dispatch() checks the method against http_method_names, and answers anything else
+    with a 405 Method Not Allowed. These pages only read, so POST, PUT, and DELETE have no
+    business here.
+    """
+
+    http_method_names = ['get', 'head']
+
+
 class NavSectionMixin:
     """Tell the template which navigation link to highlight.
 
@@ -74,7 +85,7 @@ class OwnRunsMixin:
         return Run.objects.for_user(self.request.user).with_related()
 
 
-class HomeView(NavSectionMixin, TemplateView):
+class HomeView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     template_name = 'tracker/home.html'
     nav_section = 'home'
 
@@ -88,16 +99,17 @@ class HomeView(NavSectionMixin, TemplateView):
         return context
 
 
-class AboutView(NavSectionMixin, TemplateView):
+class AboutView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     template_name = 'tracker/about.html'
     nav_section = 'about'
 
 
-class LegacyHomeView(RedirectView):
+class LegacyHomeView(ReadOnlyMixin, RedirectView):
     """Send the old /home/ address to the real home page."""
 
     pattern_name = 'tracker:home'
-    permanent = False
+    # The move is for good: a 301, so browsers and search engines update their bookmarks.
+    permanent = True
 
 
 class HealthView(View):
@@ -113,14 +125,14 @@ class HealthView(View):
         return JsonResponse({'status': 'ok'})
 
 
-class DatasetListView(NavSectionMixin, ListView):
+class DatasetListView(ReadOnlyMixin, NavSectionMixin, ListView):
     # With no template_name, ListView uses <app>/<model>_list.html: tracker/dataset_list.html.
     model = Dataset
     context_object_name = 'datasets'
     nav_section = 'datasets'
 
 
-class DatasetDetailView(NavSectionMixin, DetailView):
+class DatasetDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
     """One dataset and the current user's runs trained on it.
 
     Datasets are shared, so anyone can see them. Runs are private, so only the logged-in
@@ -141,7 +153,9 @@ class DatasetDetailView(NavSectionMixin, DetailView):
         return context
 
 
-class ProjectListView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, ListView):
+class ProjectListView(
+    LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnProjectsMixin, ListView
+):
     model = Project
     context_object_name = 'projects'
     nav_section = 'projects'
@@ -151,7 +165,9 @@ class ProjectListView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, Lis
         return super().get_queryset().select_related('dataset', 'owner')
 
 
-class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, DetailView):
+class ProjectDetailView(
+    LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnProjectsMixin, DetailView
+):
     model = Project
     context_object_name = 'project'
     nav_section = 'projects'
@@ -171,7 +187,7 @@ class ProjectDetailView(LoginRequiredMixin, NavSectionMixin, OwnProjectsMixin, D
 # A function decorator can't go straight on a class. method_decorator() adapts it to a
 # method, and name='dispatch' wraps dispatch(), which every request goes through.
 @method_decorator(server_timing, name='dispatch')
-class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
+class RunListView(LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnRunsMixin, ListView):
     """The user's own runs, filterable from the address (/runs/?dataset=digits&top=on).
 
     paginate_by splits the rows into pages and adds `page_obj` and `is_paginated` to the
@@ -211,7 +227,7 @@ class RunListView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, ListView):
         return context
 
 
-class RunDetailView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DetailView):
+class RunDetailView(LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnRunsMixin, DetailView):
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'

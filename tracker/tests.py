@@ -342,10 +342,10 @@ class PageViewTests(TestCase):
         self.assertTemplateUsed(response, 'tracker/about.html')
         self.assertContains(response, 'experiment tracker')
 
-    def test_legacy_home_redirects_to_home(self):
+    def test_legacy_home_redirects_to_home_permanently(self):
         response = self.client.get(reverse('tracker:legacy_home'))
 
-        self.assertRedirects(response, reverse('tracker:home'))
+        self.assertRedirects(response, reverse('tracker:home'), status_code=301)
 
 
 class DatasetViewTests(LoggedInTestCase):
@@ -476,6 +476,34 @@ class HealthViewTests(SimpleTestCase):
 
         self.assertEqual(response.status_code, 405)
         self.assertEqual(response['Allow'], 'GET, HEAD')
+
+
+class ReadOnlyViewTests(TestCase):
+    """Every page here only reads, so a method that would change something is refused.
+
+    The client is logged in: a visitor is sent to the login page first (a 302), before
+    the method is checked.
+    """
+
+    def test_every_page_refuses_post_put_and_delete(self):
+        self.client.force_login(User.objects.create_user(username='maryam'))
+        urls = [
+            reverse('tracker:home'),
+            reverse('tracker:about'),
+            reverse('tracker:legacy_home'),
+            reverse('tracker:dataset_list'),
+            reverse('tracker:dataset_detail', args=['digits']),
+            reverse('tracker:health'),
+            reverse('tracker:project_list'),
+            reverse('tracker:project_detail', args=[1]),
+            reverse('tracker:run_list'),
+            reverse('tracker:run_detail', args=[1]),
+        ]
+        for url in urls:
+            for method in ('post', 'put', 'delete'):
+                with self.subTest(url=url, method=method):
+                    response = getattr(self.client, method)(url)
+                    self.assertEqual(response.status_code, 405)
 
 
 class AdminTests(TestCase):
@@ -636,11 +664,6 @@ class GenericViewBehaviourTests(TestCase):
         response = self.client.post(reverse('tracker:dataset_list'))
 
         self.assertEqual(response.status_code, 405)
-
-    def test_legacy_home_is_a_temporary_redirect(self):
-        response = self.client.get(reverse('tracker:legacy_home'))
-
-        self.assertRedirects(response, reverse('tracker:home'), status_code=302)
 
     def test_the_default_template_name_follows_the_model_name(self):
         make_dataset()

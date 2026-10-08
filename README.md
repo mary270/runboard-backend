@@ -61,7 +61,7 @@ The defaults work for local development with no extra setup. To override them, c
 
 | Variable | What it does | Default |
 |---|---|---|
-| `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Must be set in production | A development-only key |
+| `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Required when `DJANGO_DEBUG` is false: the site refuses to start without it | A development-only key, only when `DJANGO_DEBUG` is true |
 | `DJANGO_DEBUG` | `true` shows detailed error pages. Must be `false` in production | `true` |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated host names the site can be served from | `localhost,127.0.0.1` |
 

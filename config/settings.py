@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -26,12 +27,23 @@ load_dotenv(BASE_DIR / '.env')
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-# The default below is only for local development. Set DJANGO_SECRET_KEY in production.
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'django-insecure-local-development-only')
-
 # SECURITY WARNING: don't run with debug turned on in production!
+# DEBUG comes first, because the secret key below depends on it.
 DEBUG = os.environ.get('DJANGO_DEBUG', 'true').lower() == 'true'
+
+# SECURITY WARNING: keep the secret key used in production secret!
+# The key signs session cookies, password reset links, and CSRF tokens, so anyone who
+# knows it can forge them. The fallback below is public (it is in this repository), so it
+# is only allowed in development. Without DEBUG the site refuses to start without a key,
+# instead of running with one everybody knows.
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
+if not SECRET_KEY:
+    if not DEBUG:
+        raise ImproperlyConfigured(
+            'Set DJANGO_SECRET_KEY when DJANGO_DEBUG is false. One way to make one: '
+            'python -c "import secrets; print(secrets.token_urlsafe(50))"'
+        )
+    SECRET_KEY = 'django-insecure-local-development-only'
 
 ALLOWED_HOSTS = [
     host.strip()

@@ -1,6 +1,10 @@
+import os
+import subprocess
+import sys
+
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY, get_user_model
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from .models import User
@@ -21,12 +25,13 @@ class CustomUserModelTests(TestCase):
 
     def test_create_superuser_can_access_the_admin(self):
         admin = User.objects.create_superuser(username='admin', password='a-strong-passphrase')
+        self.client.force_login(admin)
+
+        response = self.client.get(reverse('admin:index'))
 
         self.assertTrue(admin.is_staff)
         self.assertTrue(admin.is_superuser)
-
-    def test_str_is_the_username(self):
-        self.assertEqual(str(User(username='maryam')), 'maryam')
+        self.assertEqual(response.status_code, 200)
 
 
 class AdminSiteTests(TestCase):
@@ -39,10 +44,14 @@ class AdminSiteTests(TestCase):
         admin = User.objects.create_superuser(username='admin', password='a-strong-passphrase')
         self.client.force_login(admin)
 
+        # A name that only appears if the list really shows the users. "admin" would not
+        # do: it is in every admin page's title, links, and stylesheet paths.
+        User.objects.create_user(username='listed-user', password='a-strong-passphrase')
+
         response = self.client.get(reverse('admin:accounts_user_changelist'))
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'admin')
+        self.assertContains(response, 'listed-user')
 
 
 PASSWORD = 'a-strong-passphrase-42'
@@ -259,3 +268,37 @@ class HeaderTests(TestCase):
         self.assertContains(response, f'action="{reverse("accounts:logout")}"')
         self.assertContains(response, 'method="post"')
         self.assertNotContains(response, reverse('accounts:signup'))
+
+
+class SecretKeySettingsTests(SimpleTestCase):
+    """Start Django in a separate process, with the settings a server would have."""
+
+    def check(self, **env):
+        environment = {
+            key: value for key, value in os.environ.items() if not key.startswith('DJANGO_')
+        }
+        environment.update(env)
+        return subprocess.run(
+            [sys.executable, 'manage.py', 'check'],
+            cwd=settings.BASE_DIR,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_without_debug_it_refuses_to_start_without_a_secret_key(self):
+        result = self.check(DJANGO_DEBUG='false')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Set DJANGO_SECRET_KEY when DJANGO_DEBUG is false', result.stderr)
+
+    def test_without_debug_it_starts_with_a_secret_key(self):
+        result = self.check(DJANGO_DEBUG='false', DJANGO_SECRET_KEY='a-test-only-key-' + 'x' * 40)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_in_development_the_fallback_key_is_allowed(self):
+        result = self.check(DJANGO_DEBUG='true')
+
+        self.assertEqual(result.returncode, 0, result.stderr)

@@ -23,3 +23,7 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local Celery files (the filesystem broker, see the README)
+.celery-broker/
+celerybeat-schedule*

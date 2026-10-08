@@ -99,6 +99,8 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | URL routing: `path()`, `include()`, `app_name` namespaces, named URLs | `config/urls.py`, `tracker/urls.py` |
 | URL parameters with path converters (`<slug:slug>`) | `tracker/urls.py`, `dataset_detail` in `tracker/views.py` |
 | Function-based views: `render`, `JsonResponse`, `redirect`, `Http404` | `tracker/views.py` |
+| A permanent redirect (301) with `redirect(..., permanent=True)` | `legacy_home` in `tracker/views.py` |
+| Allowing only GET and HEAD with `@require_safe` (others get a 405) | `tracker/views.py`, `ReadOnlyViewTests` |
 | Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
 | Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
 | Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |

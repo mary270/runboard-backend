@@ -41,10 +41,10 @@ class PageViewTests(SimpleTestCase):
         self.assertTemplateUsed(response, 'tracker/about.html')
         self.assertContains(response, 'experiment tracker')
 
-    def test_legacy_home_redirects_to_home(self):
+    def test_legacy_home_redirects_to_home_permanently(self):
         response = self.client.get(reverse('tracker:legacy_home'))
 
-        self.assertRedirects(response, reverse('tracker:home'))
+        self.assertRedirects(response, reverse('tracker:home'), status_code=301)
 
 
 class DatasetViewTests(SimpleTestCase):
@@ -134,3 +134,31 @@ class HealthViewTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['Content-Type'], 'application/json')
         self.assertEqual(response.json(), {'status': 'ok'})
+
+    def test_head_requests_are_allowed(self):
+        self.assertEqual(self.client.head(reverse('tracker:health')).status_code, 200)
+
+    def test_posting_to_health_is_a_405(self):
+        response = self.client.post(reverse('tracker:health'))
+
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(response['Allow'], 'GET, HEAD')
+
+
+class ReadOnlyViewTests(SimpleTestCase):
+    """Every page here only reads, so a method that would change something is refused."""
+
+    def test_every_page_refuses_post_put_and_delete(self):
+        urls = [
+            reverse('tracker:home'),
+            reverse('tracker:about'),
+            reverse('tracker:legacy_home'),
+            reverse('tracker:dataset_list'),
+            reverse('tracker:dataset_detail', args=['digits']),
+            reverse('tracker:health'),
+        ]
+        for url in urls:
+            for method in ('post', 'put', 'delete'):
+                with self.subTest(url=url, method=method):
+                    response = getattr(self.client, method)(url)
+                    self.assertEqual(response.status_code, 405)

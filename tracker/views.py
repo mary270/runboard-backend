@@ -44,6 +44,17 @@ from .tasks import start_training
 logger = logging.getLogger(__name__)
 
 
+class ReadOnlyMixin:
+    """Only answer GET and HEAD: the class-based version of @require_safe.
+
+    View.dispatch() checks the method against http_method_names, and answers anything else
+    with a 405 Method Not Allowed. These pages only read, so POST, PUT, and DELETE have no
+    business here.
+    """
+
+    http_method_names = ['get', 'head']
+
+
 class NavSectionMixin:
     """Tell the template which navigation link to highlight.
 
@@ -98,7 +109,7 @@ class OwnerContextMixin:
         return context
 
 
-class HomeView(NavSectionMixin, TemplateView):
+class HomeView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     template_name = 'tracker/home.html'
     nav_section = 'home'
 
@@ -113,16 +124,17 @@ class HomeView(NavSectionMixin, TemplateView):
         return context
 
 
-class AboutView(NavSectionMixin, TemplateView):
+class AboutView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     template_name = 'tracker/about.html'
     nav_section = 'about'
 
 
-class LegacyHomeView(RedirectView):
+class LegacyHomeView(ReadOnlyMixin, RedirectView):
     """Send the old /home/ address to the real home page."""
 
     pattern_name = 'tracker:home'
-    permanent = False
+    # The move is for good: a 301, so browsers and search engines update their bookmarks.
+    permanent = True
 
 
 class HealthView(View):
@@ -147,14 +159,14 @@ class HealthView(View):
         return JsonResponse({'status': 'ok', 'database': 'ok'})
 
 
-class DatasetListView(NavSectionMixin, ListView):
+class DatasetListView(ReadOnlyMixin, NavSectionMixin, ListView):
     # With no template_name, ListView uses <app>/<model>_list.html: tracker/dataset_list.html.
     model = Dataset
     context_object_name = 'datasets'
     nav_section = 'datasets'
 
 
-class DatasetDetailView(NavSectionMixin, DetailView):
+class DatasetDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
     """One dataset and the current user's runs trained on it.
 
     Datasets are shared, so anyone can see them. Runs are private, so only the logged-in
@@ -175,7 +187,9 @@ class DatasetDetailView(NavSectionMixin, DetailView):
         return context
 
 
-class ProjectListView(RoleRequiredMixin, NavSectionMixin, VisibleProjectsMixin, ListView):
+class ProjectListView(
+    RoleRequiredMixin, ReadOnlyMixin, NavSectionMixin, VisibleProjectsMixin, ListView
+):
     permission_required = 'tracker.view_project'
     model = Project
     context_object_name = 'projects'
@@ -187,7 +201,12 @@ class ProjectListView(RoleRequiredMixin, NavSectionMixin, VisibleProjectsMixin, 
 
 
 class ProjectDetailView(
-    RoleRequiredMixin, NavSectionMixin, VisibleProjectsMixin, OwnerContextMixin, DetailView
+    RoleRequiredMixin,
+    ReadOnlyMixin,
+    NavSectionMixin,
+    VisibleProjectsMixin,
+    OwnerContextMixin,
+    DetailView,
 ):
     permission_required = 'tracker.view_project'
     model = Project
@@ -212,7 +231,7 @@ class ProjectDetailView(
 # A function decorator can't go straight on a class. method_decorator() adapts it to a
 # method, and name='dispatch' wraps dispatch(), which every request goes through.
 @method_decorator(server_timing, name='dispatch')
-class RunListView(RoleRequiredMixin, NavSectionMixin, VisibleRunsMixin, ListView):
+class RunListView(RoleRequiredMixin, ReadOnlyMixin, NavSectionMixin, VisibleRunsMixin, ListView):
     """The user's own runs, filterable from the address (/runs/?dataset=digits&top=on).
 
     paginate_by splits the rows into pages and adds `page_obj` and `is_paginated` to the
@@ -254,7 +273,12 @@ class RunListView(RoleRequiredMixin, NavSectionMixin, VisibleRunsMixin, ListView
 
 
 class RunDetailView(
-    RoleRequiredMixin, NavSectionMixin, VisibleRunsMixin, OwnerContextMixin, DetailView
+    RoleRequiredMixin,
+    ReadOnlyMixin,
+    NavSectionMixin,
+    VisibleRunsMixin,
+    OwnerContextMixin,
+    DetailView,
 ):
     permission_required = 'tracker.view_run'
     model = Run
@@ -459,7 +483,7 @@ class TrainingJobCreateView(RoleRequiredMixin, NavSectionMixin, CreateView):
         return response
 
 
-class TrainingJobDetailView(RoleRequiredMixin, NavSectionMixin, DetailView):
+class TrainingJobDetailView(RoleRequiredMixin, ReadOnlyMixin, NavSectionMixin, DetailView):
     """A job's progress. The page reloads itself every few seconds until the job is done."""
 
     permission_required = 'tracker.view_trainingjob'

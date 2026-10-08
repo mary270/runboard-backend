@@ -330,11 +330,20 @@ class ProductionSettingsTests(SimpleTestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_it_refuses_to_start_without_debug_and_with_the_default_key(self):
-        result = self.manage('check', DJANGO_DEBUG='false')
+    def test_it_refuses_to_start_without_debug_and_with_the_development_key(self):
+        result = self.manage(
+            'check',
+            DJANGO_DEBUG='false',
+            DJANGO_SECRET_KEY='django-insecure-local-development-only',
+        )
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Set DJANGO_SECRET_KEY to a long random value', result.stderr)
+
+    def test_a_short_key_is_refused(self):
+        result = self.manage('check', DJANGO_DEBUG='false', DJANGO_SECRET_KEY='too-short-0123')
+
+        self.assertIn('at least 50 characters', result.stderr)
 
     def test_the_placeholder_from_env_example_is_refused_too(self):
         result = self.manage('check', DJANGO_DEBUG='false', DJANGO_SECRET_KEY='change-me')

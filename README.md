@@ -753,6 +753,6 @@ This is a learning project that runs on my laptop. To put it online I would:
 
 - Use **PostgreSQL** instead of SQLite (only `DATABASES` changes, thanks to the ORM), and run `migrate` as part of each deploy
 - Set `DJANGO_DEBUG=false`, a real `DJANGO_SECRET_KEY`, and `DJANGO_ALLOWED_HOSTS`, and serve it with **Gunicorn** behind a web server, with HTTPS
-- **Compile Tailwind** ahead of time instead of loading it from a CDN, and serve static files with WhiteNoise or the web server
+- **Compile Tailwind** ahead of time instead of running its browser build from `static/vendor/`, and serve static files with WhiteNoise or the web server
 - Run **Redis** and the **Celery worker and beat** as services that restart on their own, and give the training task a time limit
 - Rate-limit the API, and log in a format a monitoring tool can read

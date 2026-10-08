@@ -48,7 +48,18 @@ class NavSectionMixin:
         return context
 
 
-class HomeView(NavSectionMixin, TemplateView):
+class ReadOnlyMixin:
+    """Only answer GET and HEAD: the class-based version of @require_safe.
+
+    View.dispatch() checks the method against http_method_names, and answers anything else
+    with a 405 Method Not Allowed. These pages only read, so POST, PUT, and DELETE have no
+    business here.
+    """
+
+    http_method_names = ['get', 'head']
+
+
+class HomeView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     template_name = 'tracker/home.html'
     nav_section = 'home'
 
@@ -59,16 +70,17 @@ class HomeView(NavSectionMixin, TemplateView):
         return context
 
 
-class AboutView(NavSectionMixin, TemplateView):
+class AboutView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     template_name = 'tracker/about.html'
     nav_section = 'about'
 
 
-class LegacyHomeView(RedirectView):
+class LegacyHomeView(ReadOnlyMixin, RedirectView):
     """Send the old /home/ address to the real home page."""
 
     pattern_name = 'tracker:home'
-    permanent = False
+    # The move is for good: a 301, so browsers and search engines update their bookmarks.
+    permanent = True
 
 
 class HealthView(View):
@@ -84,14 +96,14 @@ class HealthView(View):
         return JsonResponse({'status': 'ok'})
 
 
-class DatasetListView(NavSectionMixin, ListView):
+class DatasetListView(ReadOnlyMixin, NavSectionMixin, ListView):
     # With no template_name, ListView uses <app>/<model>_list.html: tracker/dataset_list.html.
     model = Dataset
     context_object_name = 'datasets'
     nav_section = 'datasets'
 
 
-class DatasetDetailView(NavSectionMixin, DetailView):
+class DatasetDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
     """One dataset and the runs trained on it.
 
     DetailView looks the dataset up with the `slug` from the URL, and answers with the
@@ -109,13 +121,13 @@ class DatasetDetailView(NavSectionMixin, DetailView):
         return context
 
 
-class ProjectListView(NavSectionMixin, ListView):
+class ProjectListView(ReadOnlyMixin, NavSectionMixin, ListView):
     model = Project
     context_object_name = 'projects'
     nav_section = 'projects'
 
 
-class ProjectDetailView(NavSectionMixin, DetailView):
+class ProjectDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
     model = Project
     context_object_name = 'project'
     nav_section = 'projects'
@@ -127,7 +139,7 @@ class ProjectDetailView(NavSectionMixin, DetailView):
         return context
 
 
-class RunListView(NavSectionMixin, ListView):
+class RunListView(ReadOnlyMixin, NavSectionMixin, ListView):
     """Every run, filterable from the address (/runs/?dataset=digits&optimizer=adam).
 
     paginate_by splits the rows into pages and adds `page_obj` and `is_paginated` to the
@@ -167,7 +179,7 @@ class RunListView(NavSectionMixin, ListView):
         return context
 
 
-class RunDetailView(NavSectionMixin, DetailView):
+class RunDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'

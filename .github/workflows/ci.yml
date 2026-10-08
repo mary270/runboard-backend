@@ -7,6 +7,11 @@ on:
   push:
     branches: [main]
 
+# The job only reads the code. A read-only token means that even a compromised package
+# installed by pip can't push code or edit pull requests with it.
+permissions:
+  contents: read
+
 jobs:
   checks:
     name: Lint and test

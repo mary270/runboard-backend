@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import re
 from datetime import timedelta
@@ -438,6 +439,26 @@ class BaseLayoutTests(TestCase):
                 self.assertTemplateUsed(response, 'base.html')
                 self.assertTemplateUsed(response, '_nav.html')
                 self.assertContains(response, 'RunBoard backend, built with Django.')
+
+    def test_scripts_come_from_this_site_not_another_server(self):
+        response = self.client.get(reverse('tracker:home'))
+        page = response.content.decode()
+
+        self.assertIn('/static/vendor/tailwindcss-browser-4.3.3.js', page)
+        # A script from another server runs with full access to the page, so none is loaded.
+        sources = re.findall(r'<script[^>]*\bsrc="([^"]+)"', page)
+        self.assertTrue(sources)
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertTrue(source.startswith('/static/'), source)
+
+    def test_the_vendored_tailwind_file_is_the_published_one(self):
+        path = finders.find('vendor/tailwindcss-browser-4.3.3.js')
+
+        with open(path, 'rb') as file:
+            digest = hashlib.sha256(file.read()).hexdigest()
+
+        self.assertEqual(digest, 'a60c785630a06196808cbe79e6f7bdb4abcc8f4421a47b56f29338fc84805e3b')
 
     def test_child_templates_extend_the_page_title(self):
         response = self.client.get(reverse('tracker:dataset_list'))

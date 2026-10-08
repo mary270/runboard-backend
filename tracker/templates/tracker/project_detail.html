@@ -13,7 +13,8 @@
     · owned by {{ project.owner.username }}
   </p>
 
-  {% with best=project.best_run %}
+  {# The first row of the table below, so the card and the Best badge name the same run. #}
+  {% with best=runs.0 %}
     <dl class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
       <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
         <dt class="text-xs text-slate-500 dark:text-slate-400">Runs</dt>

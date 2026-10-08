@@ -170,6 +170,15 @@ class ModelStrAndPropertyTests(TestCase):
 
         self.assertEqual(project.best_run, best)
 
+    def test_project_best_run_breaks_a_tie_by_name_like_the_tables(self):
+        project = make_project()
+        # Created in the opposite order to the names, so insertion order can't hide a bug.
+        make_run(project, name='b-run', accuracy=96.5)
+        first_by_name = make_run(project, name='a-run', accuracy=96.5)
+
+        self.assertEqual(project.best_run, first_by_name)
+        self.assertEqual(project.best_run, project.runs.all().first())
+
     def test_project_best_run_is_none_without_runs(self):
         self.assertIsNone(make_project().best_run)
 
@@ -737,6 +746,18 @@ class ProjectViewTests(LoggedInTestCase):
         self.assertEqual([run.name for run in response.context['runs']], ['better', 'worse'])
         self.assertContains(response, best.get_absolute_url())
         self.assertContains(response, '99.0%')
+
+    def test_the_best_run_card_and_the_best_badge_name_the_same_run(self):
+        project = make_project()
+        make_run(project, name='b-run', accuracy=96.5)
+        tied_best = make_run(project, name='a-run', accuracy=96.5)
+
+        page = self.client.get(project.get_absolute_url()).content.decode()
+
+        card = re.search(r'Best run</dt>\s*<dd[^>]*>\s*<a href="([^"]+)"', page)
+        badge_row = re.search(r'<a href="([^"]+)"[^>]*>[^<]+</a>\s*<span[^>]*>Best</span>', page)
+        self.assertEqual(card.group(1), tied_best.get_absolute_url())
+        self.assertEqual(badge_row.group(1), tied_best.get_absolute_url())
 
     def test_detail_only_lists_that_projects_runs(self):
         project = make_project(name='First')

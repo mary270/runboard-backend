@@ -131,6 +131,8 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Default template and context names (`<app>/<model>_list.html`, `object_list`) | `DatasetListView`, `ProjectListView` |
 | HTTP method dispatch (`get()`, 405 responses) | `HealthView` in `tracker/views.py` |
 | `JsonResponse` | `HealthView` |
+| A permanent redirect (301): `RedirectView` with `permanent = True` | `LegacyHomeView` in `tracker/views.py` |
+| Only GET and HEAD on read-only pages (`http_method_names`, others get a 405) | `ReadOnlyMixin` in `tracker/views.py`, `ReadOnlyViewTests` |
 | Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
 | Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
 | Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |

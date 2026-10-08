@@ -96,6 +96,8 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | URL routing: `path()`, `include()`, `app_name` namespaces, named URLs | `config/urls.py`, `tracker/urls.py` |
 | URL parameters with path converters (`<slug:slug>`) | `tracker/urls.py`, `dataset_detail` in `tracker/views.py` |
 | Function-based views: `HttpResponse`, `JsonResponse`, `redirect`, `Http404`, `reverse` | `tracker/views.py` |
+| A permanent redirect (301) with `redirect(..., permanent=True)` | `legacy_home` in `tracker/views.py` |
+| Allowing only GET and HEAD with `@require_safe` (others get a 405) | `tracker/views.py`, `ReadOnlyViewTests` |
 
 ### Pages so far
 

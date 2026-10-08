@@ -3,6 +3,9 @@
 A view is a Python function that takes a request and returns a response. These views
 build their HTML by hand to keep the focus on URLs and views. Templates replace the
 hand-written HTML in the next PR.
+
+Every view here only reads, so each has @require_safe: GET and HEAD are allowed, and any
+other method (POST, PUT, DELETE) gets a 405 Method Not Allowed instead of a page.
 """
 
 from django.http import Http404, HttpResponse, JsonResponse
@@ -10,6 +13,7 @@ from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
+from django.views.decorators.http import require_safe
 
 from .datasets import DATASETS
 
@@ -31,6 +35,7 @@ def page(title, body):
     return HttpResponse(html)
 
 
+@require_safe
 def home(request):
     body = format_html(
         '<p>Track and compare your machine learning training runs.</p>'
@@ -40,6 +45,7 @@ def home(request):
     return page('RunBoard', body)
 
 
+@require_safe
 def about(request):
     # mark_safe tells Django this fixed HTML is trusted. Anything that comes from a user or
     # the URL goes through format_html instead, which escapes it.
@@ -50,11 +56,17 @@ def about(request):
     return page('About', body)
 
 
+@require_safe
 def legacy_home(request):
-    """Send the old /home/ address to the real home page."""
-    return redirect('tracker:home')
+    """Send the old /home/ address to the real home page.
+
+    The move is for good, so the redirect is permanent: a 301, not redirect()'s default
+    302. Browsers and search engines then update their bookmarks to the new address.
+    """
+    return redirect('tracker:home', permanent=True)
 
 
+@require_safe
 def dataset_list(request):
     items = format_html_join(
         '',
@@ -67,6 +79,7 @@ def dataset_list(request):
     return page('Datasets', format_html('<ul>{}</ul>', items))
 
 
+@require_safe
 def dataset_detail(request, slug):
     """Show one dataset. `slug` comes from the URL, for example /datasets/digits/."""
     dataset = DATASETS.get(slug)
@@ -87,6 +100,7 @@ def dataset_detail(request, slug):
     return page(dataset['name'], body)
 
 
+@require_safe
 def health(request):
     """A tiny JSON endpoint that monitoring tools can call to check the site is up."""
     return JsonResponse({'status': 'ok'})

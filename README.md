@@ -103,7 +103,7 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
 templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
-static/        Project-wide static files (favicon)
+static/        Project-wide static files (favicon), and vendor/ for third-party files
 scripts/       post_run.py: trains a network and sends the result with an API key
 manage.py      Command-line tool for every Django command
 ```
@@ -254,7 +254,9 @@ Small pieces used in more than one place are partials, pulled in with `{% includ
 
 Django escapes every `{{ value }}` automatically, so text from a user or the URL can't inject HTML into the page.
 
-Tailwind CSS is loaded from a CDN script in `base.html`. That keeps the project free of a Node build step while I focus on Django. A production site would compile the CSS ahead of time.
+Tailwind CSS 4.3.3 styles the pages. Its browser build is a file in `static/vendor/`, served by this site like the favicon, so the project needs no Node build step. It is not loaded from a CDN: a script from another server runs with full access to every page (it could read forms and the CSRF token), and a floating version such as `@4` would run whatever was published last.
+
+The file is byte for byte the one in the official npm package `@tailwindcss/browser@4.3.3` (MIT licence, in `static/vendor/tailwindcss-LICENSE.txt`). A test checks its SHA-256, `a60c785630a06196808cbe79e6f7bdb4abcc8f4421a47b56f29338fc84805e3b`, so a change to it can't go unnoticed. `.gitattributes` stops Git from changing its line endings. To upgrade, download the new version's `dist/index.global.js` from npm, check it, replace the file, and update the checksum in the test. A production site would go one step further and compile the CSS ahead of time, with no Tailwind JavaScript in the browser at all.
 
 ### Class-based views
 

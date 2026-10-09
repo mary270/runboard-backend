@@ -3690,6 +3690,37 @@ class TrainRunTaskTests(TestCase):
         self.assertEqual(outcome.result, TrainingJob.Status.SUCCEEDED)
         self.assertFalse(Run.objects.exists())
 
+    def test_two_workers_with_the_same_message_train_the_job_once(self):
+        job = make_job(self.project)
+        other_worker = {'claimed': None}
+
+        def second_worker_claims_after_the_first_query(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            # Right after this worker's first query on the job, the other worker claims it,
+            # the way the task should: one conditional UPDATE.
+            if other_worker['claimed'] is None and 'tracker_trainingjob' in sql:
+                other_worker['claimed'] = 0  # stops this hook running for its own query
+                other_worker['claimed'] = TrainingJob.objects.filter(
+                    pk=job.pk, status=TrainingJob.Status.QUEUED
+                ).update(status=TrainingJob.Status.RUNNING)
+            return result
+
+        with connection.execute_wrapper(second_worker_claims_after_the_first_query):
+            tasks.train_run.apply(args=[job.pk])
+
+        trained_here = Run.objects.filter(name=job.run_name).exists()
+        # Exactly one of the two may own the job.
+        self.assertNotEqual(bool(other_worker['claimed']), trained_here)
+
+    def test_a_job_deleted_before_the_worker_got_it_is_skipped(self):
+        job_id = make_job(self.project).pk
+        TrainingJob.objects.filter(pk=job_id).delete()
+
+        with self.assertLogs('tracker.tasks', level='WARNING'):
+            outcome = tasks.train_run.apply(args=[job_id])
+
+        self.assertEqual(outcome.result, 'missing')
+
     def test_a_failure_is_recorded_on_the_job(self):
         unknown = make_dataset(slug='imagenet', name='ImageNet')
         job = make_job(make_project(owner=self.project.owner, dataset=unknown, name='Other'))

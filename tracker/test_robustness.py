@@ -24,11 +24,18 @@ PASSWORD = 'a-strong-passphrase'
 
 
 class RateLimitTestCase(TestCase):
-    """The tests switch rate limiting off (settings.TESTING). These switch it back on."""
+    """The tests switch rate limiting off (settings.TESTING). These switch it back on.
+
+    The limits count in fixed windows of time, so the clock is frozen in the middle of one:
+    a slow test that crossed a window boundary would see its count start again.
+    """
 
     def setUp(self):
         caches['ratelimit'].clear()
         self.addCleanup(caches['ratelimit'].clear)
+        frozen = patch.object(ratelimit.time, 'time', return_value=1_000_020.0)
+        frozen.start()
+        self.addCleanup(frozen.stop)
 
 
 @override_settings(RATE_LIMITS={'test': (2, 60)})

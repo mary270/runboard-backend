@@ -184,17 +184,19 @@ class RunListView(LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnRunsMix
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        # Only valid filters are applied. An invalid one shows an error in the form.
-        if self.filter_form.is_valid():
-            dataset = self.filter_form.cleaned_data['dataset']
-            optimizer = self.filter_form.cleaned_data['optimizer']
-            # The queryset comes from Run.objects, so the RunQuerySet methods chain here.
-            if dataset:
-                queryset = queryset.on_dataset(dataset)
-            if optimizer:
-                queryset = queryset.filter(optimizer=optimizer)
-            if self.filter_form.cleaned_data['top']:
-                queryset = queryset.top()
+        # Each filter that passed is applied on its own, and an invalid one shows an error
+        # in the form. is_valid() is False as soon as one field fails, but it still fills
+        # cleaned_data with the fields that passed, so one bad value doesn't switch off the
+        # good ones. A failed field is missing from cleaned_data, hence .get().
+        self.filter_form.is_valid()
+        filters = self.filter_form.cleaned_data
+        # The queryset comes from Run.objects, so the RunQuerySet methods chain here.
+        if filters.get('dataset'):
+            queryset = queryset.on_dataset(filters['dataset'])
+        if filters.get('optimizer'):
+            queryset = queryset.filter(optimizer=filters['optimizer'])
+        if filters.get('top'):
+            queryset = queryset.top()
         return queryset
 
     def get_context_data(self, **kwargs):

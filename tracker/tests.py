@@ -863,6 +863,40 @@ class RunListViewTests(LoggedInTestCase):
         self.assertEqual(response.context['page_obj'].paginator.count, 12)
         self.assertContains(response, 'Select a valid choice')
 
+    def test_a_valid_dataset_still_applies_when_the_optimizer_is_invalid(self):
+        other_dataset = make_dataset(slug='breast-cancer', name='Breast cancer diagnosis')
+        other_project = make_project(owner=self.project.owner, dataset=other_dataset, name='Other')
+        make_run(other_project, name='cancer-run')
+
+        response = self.client.get(
+            reverse('tracker:run_list'), {'dataset': 'digits', 'optimizer': 'rmsprop'}
+        )
+
+        names = [run.name for run in response.context['page_obj'].paginator.object_list]
+        self.assertNotIn('cancer-run', names)
+        self.assertEqual(len(names), 12)
+        self.assertContains(response, 'Select a valid choice')
+
+    def test_the_top_filter_still_applies_when_the_optimizer_is_invalid(self):
+        make_run(self.project, name='top-run', accuracy=99.0)
+
+        response = self.client.get(
+            reverse('tracker:run_list'), {'top': 'on', 'optimizer': 'rmsprop'}
+        )
+
+        self.assertEqual([run.name for run in response.context['runs']], ['top-run'])
+        self.assertContains(response, 'Select a valid choice')
+
+    def test_a_valid_optimizer_still_applies_when_the_dataset_is_invalid(self):
+        make_run(self.project, name='sgd-run', optimizer=Optimizer.SGD)
+
+        response = self.client.get(
+            reverse('tracker:run_list'), {'dataset': 'imagenet', 'optimizer': 'sgd'}
+        )
+
+        self.assertEqual([run.name for run in response.context['runs']], ['sgd-run'])
+        self.assertContains(response, 'Select a valid choice')
+
     def test_filters_with_no_match_show_a_message(self):
         make_dataset(slug='breast-cancer', name='Breast cancer diagnosis')  # no runs on it
 

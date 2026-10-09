@@ -6,6 +6,7 @@ from io import StringIO
 from unittest.mock import patch
 
 from django import forms
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.models import AnonymousUser
@@ -1678,6 +1679,27 @@ class TopRunAdminTests(TestCase):
         self.assertContains(response, 'top-run')
         self.assertNotContains(response, 'ordinary-run')
 
+    def test_editing_a_run_in_the_top_runs_admin_updates_the_project_summary(self):
+        run = Run.objects.get(name='top-run')
+        values = {
+            'project': run.project_id,
+            'ml_model': run.ml_model_id,
+            'name': run.name,
+            'optimizer': run.optimizer,
+            'learning_rate': run.learning_rate,
+            'batch_size': run.batch_size,
+            'epochs': run.epochs,
+            'accuracy': 92.0,
+            'loss': run.loss,
+            'notes': run.notes,
+        }
+
+        response = self.client.post(reverse('admin:tracker_toprun_change', args=[run.pk]), values)
+
+        self.assertEqual(response.status_code, 302, getattr(response, 'context', None))
+        run.project.refresh_from_db()
+        self.assertEqual(run.project.best_accuracy, 92.0)
+
     def test_the_ordinary_run_section_lists_everything(self):
         response = self.client.get(reverse('admin:tracker_run_changelist'))
 
@@ -2191,6 +2213,35 @@ class ProjectSummarySignalTests(TestCase):
         self.assertEqual(self.summary(), (1, 90))
         self.assertEqual(self.summary(other), (1, 99))
 
+    def test_lowering_a_run_through_the_top_run_proxy_updates_the_summary(self):
+        run = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=95)
+        top = TopRun.objects.get(pk=run.pk)
+
+        top.accuracy = 90
+        top.save()
+
+        self.assertEqual(self.summary(), (2, 95))
+
+    def test_deleting_a_run_through_the_top_run_proxy_updates_the_summary(self):
+        run = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=95)
+
+        TopRun.objects.get(pk=run.pk).delete()
+
+        self.assertEqual(self.summary(), (1, 95))
+
+    def test_moving_a_run_through_the_top_run_proxy_updates_both_projects(self):
+        other = make_project(owner=self.project.owner, dataset=self.project.dataset, name='Other')
+        run = make_run(self.project, name='a', accuracy=99)
+        top = TopRun.objects.get(pk=run.pk)
+
+        top.project = other
+        top.save()
+
+        self.assertEqual(self.summary(), (0, None))
+        self.assertEqual(self.summary(other), (1, 99))
+
     def test_deleting_a_project_with_runs_does_not_fail(self):
         make_run(self.project, name='a')
         make_run(self.project, name='b')
@@ -2267,9 +2318,32 @@ class SignalRegistrationTests(TestCase):
         self.assertTrue(post_save.has_listeners(Run))
         self.assertTrue(post_delete.has_listeners(Run))
 
+    def test_the_receivers_are_connected_to_every_proxy_of_run_too(self):
+        proxies = [
+            model
+            for model in apps.get_app_config('tracker').get_models()
+            if model._meta.proxy and issubclass(model, Run)
+        ]
+
+        self.assertIn(TopRun, proxies)
+        for model in proxies:
+            for signal in (pre_save, post_save, post_delete):
+                with self.subTest(model=model.__name__, signal=signal):
+                    self.assertTrue(signal.has_listeners(model))
+
+    def test_a_run_save_refreshes_the_summary_once_not_once_per_model(self):
+        project = make_project()
+
+        with patch.object(Project, 'refresh_summary') as refresh:
+            make_run(project, name='a', accuracy=90)
+
+        refresh.assert_called_once_with(project.pk)
+
     def test_receivers_can_be_disconnected_which_shows_the_model_does_not_depend_on_them(self):
         project = make_project()
-        post_save.disconnect(sender=Run, dispatch_uid='refresh_summary_after_save')
+        post_save.disconnect(
+            sender=Run, dispatch_uid=signals.dispatch_uid('refresh_summary_after_save', Run)
+        )
         try:
             make_run(project, name='quiet', accuracy=90)
             project.refresh_from_db()
@@ -2278,7 +2352,7 @@ class SignalRegistrationTests(TestCase):
             post_save.connect(
                 signals.refresh_summary_after_save,
                 sender=Run,
-                dispatch_uid='refresh_summary_after_save',
+                dispatch_uid=signals.dispatch_uid('refresh_summary_after_save', Run),
             )
 
         make_run(project, name='loud', accuracy=95)
@@ -2290,7 +2364,7 @@ class SignalRegistrationTests(TestCase):
         post_save.connect(
             signals.refresh_summary_after_save,
             sender=Run,
-            dispatch_uid='refresh_summary_after_save',
+            dispatch_uid=signals.dispatch_uid('refresh_summary_after_save', Run),
         )
 
         make_run(project, name='a')

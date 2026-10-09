@@ -559,18 +559,45 @@ class ApiKeyMiddlewareTests(TestCase):
             middleware[position - 1], 'django.contrib.auth.middleware.AuthenticationMiddleware'
         )
 
-    def test_a_valid_key_logs_the_request_in_as_its_user(self):
-        # Any page works, not just the API: the profile page needs a logged-in user.
-        response = self.client.get(reverse('accounts:profile'), **bearer(self.raw_key))
+    def api(self, **headers):
+        return self.client.get(reverse('tracker:api_runs'), **headers)
+
+    def test_a_valid_key_logs_an_api_request_in_as_its_user(self):
+        response = self.api(**bearer(self.raw_key))
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context['user'], self.user)
+        self.assertEqual(response.wsgi_request.user, self.user)
         self.assertEqual(response.wsgi_request.api_key, self.api_key)
+
+    def test_a_key_does_not_log_in_to_the_sites_pages(self):
+        # Only the API takes keys. The profile page needs a login, so it sends the key's
+        # owner to the login page as if there were no key.
+        response = self.client.get(reverse('accounts:profile'), **bearer(self.raw_key))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.url.startswith(reverse('accounts:login')))
+        self.assertIsNone(response.wsgi_request.api_key)
+
+    def test_a_leaked_key_cannot_create_a_new_key(self):
+        url = reverse('accounts:api_key_create')
+
+        page = self.client.get(url, **bearer(self.raw_key))
+        posted = self.client.post(url, {'name': 'attacker'}, **bearer(self.raw_key))
+
+        self.assertEqual(page.status_code, 302)
+        self.assertEqual(posted.status_code, 302)
+        self.assertEqual(list(self.user.api_keys.values_list('name', flat=True)), ['laptop'])
+
+    def test_a_wrong_key_on_a_page_is_ignored_not_refused(self):
+        response = self.client.get(reverse('tracker:home'), **bearer('rb_wrong'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context['user'].is_authenticated)
 
     def test_it_records_when_the_key_was_last_used(self):
         self.assertIsNone(self.api_key.last_used_at)
 
-        self.client.get(reverse('tracker:home'), **bearer(self.raw_key))
+        self.api(**bearer(self.raw_key))
 
         self.api_key.refresh_from_db()
         self.assertIsNotNone(self.api_key.last_used_at)
@@ -580,7 +607,7 @@ class ApiKeyMiddlewareTests(TestCase):
         revoked.revoke()
         for raw_key in ['rb_wrong', revoked_raw, '']:
             with self.subTest(raw_key=raw_key):
-                response = self.client.get(reverse('tracker:home'), **bearer(raw_key))
+                response = self.api(**bearer(raw_key))
 
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(response['WWW-Authenticate'], 'Bearer')
@@ -604,16 +631,15 @@ class ApiKeyMiddlewareTests(TestCase):
         other = User.objects.create_user(username='other')
         self.client.force_login(other)
 
-        response = self.client.get(reverse('accounts:profile'), **bearer(self.raw_key))
+        response = self.api(**bearer(self.raw_key))
 
-        self.assertEqual(response.context['user'], self.user)
+        self.assertEqual(response.wsgi_request.user, self.user)
 
     def test_the_scheme_is_not_case_sensitive(self):
-        response = self.client.get(
-            reverse('accounts:profile'), HTTP_AUTHORIZATION=f'bearer {self.raw_key}'
-        )
+        response = self.api(HTTP_AUTHORIZATION=f'bearer {self.raw_key}')
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.wsgi_request.api_key, self.api_key)
 
 
 class ApiKeyPageTests(TestCase):

@@ -612,7 +612,7 @@ With `DEBUG` on, Django shows its yellow debug page instead of 400.html and 500.
 | A valid key | Sets `request.user` to the key's user and `request.api_key` to the key, and records when the key was last used |
 | A wrong or revoked key | Answers 401 straight away. The view never runs, and the request does not fall back to a session |
 
-Because it is middleware, a key works on every page, not just the API.
+Keys only count under `/api/`. Everywhere else the header is ignored, so a key is only good for the API. Otherwise someone holding a leaked key could open the profile page and create a fresh key, and revoking the leaked one would no longer lock them out (CSRF protection doesn't help here, because the attacker controls the client and can read the form's token).
 
 **The keys.** Each user creates keys on their profile page. A key is `rb_` and 32 random bytes. Only its SHA-256 hash is stored, like a password, so a leaked database can't be used to log in. The key itself is shown once, on the page rendered straight from the POST, with `never_cache`. It is never in a redirect, the session, or a message. A password needs a slow hash because people choose guessable ones. A random key can't be guessed, and a fast hash matters here because it runs on every request. The first 10 characters are stored too, so you can tell your keys apart, and a key can be revoked.
 

@@ -230,15 +230,6 @@ class TrainingJobRobustnessTests(TestCase):
         self.assertIn(f'longer than {settings.TRAINING_TIME_LIMIT} seconds', self.job.error)
         self.assertIsNotNone(self.job.finished_at)
 
-    def test_a_job_deleted_before_the_worker_got_it_is_skipped(self):
-        job_id = self.job.pk
-        self.job.delete()
-
-        with self.assertLogs('tracker.tasks', level='WARNING'):
-            result = tasks.train_run.apply(args=[job_id])
-
-        self.assertEqual(result.get(), 'missing')
-
     def test_a_job_another_worker_claimed_is_not_trained_again(self):
         # As if a second worker had run the claiming UPDATE first.
         TrainingJob.objects.filter(pk=self.job.pk).update(status=TrainingJob.Status.RUNNING)

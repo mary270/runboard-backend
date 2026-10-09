@@ -25,14 +25,27 @@ def server_timing(view):
     """Measure how long the view takes and send it in a Server-Timing header.
 
     The browser's developer tools show it under Network > Timing.
+
+    A class-based view such as ListView returns a TemplateResponse, which is rendered
+    after the view has returned, and its main query only runs when the template reads
+    the rows (QuerySets are lazy). Most of the time is spent there, so for an unrendered
+    response the clock stops in a post-render callback, once the HTML exists.
     """
 
     @wraps(view)
     def wrapper(request, *args, **kwargs):
         start = time.perf_counter()
         response = view(request, *args, **kwargs)
-        milliseconds = (time.perf_counter() - start) * 1000
-        response['Server-Timing'] = f'view;dur={milliseconds:.1f}'
+
+        def add_header(rendered):
+            milliseconds = (time.perf_counter() - start) * 1000
+            rendered['Server-Timing'] = f'view;dur={milliseconds:.1f}'
+
+        # A plain HttpResponse has no is_rendered: it is finished already.
+        if getattr(response, 'is_rendered', True):
+            add_header(response)
+        else:
+            response.add_post_render_callback(add_header)
         return response
 
     return wrapper

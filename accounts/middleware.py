@@ -13,6 +13,9 @@ from django.utils import timezone
 
 from .models import ApiKey
 
+# The only addresses where an API key logs a request in.
+API_PREFIX = '/api/'
+
 
 def unauthorized(message):
     """A 401 answer. WWW-Authenticate tells the client which kind of credentials to send."""
@@ -26,8 +29,12 @@ class ApiKeyAuthenticationMiddleware:
     every request instead. This must come after Django's AuthenticationMiddleware, which
     sets request.user from the session first. When there is a key, its user replaces it.
 
-    - No Authorization header, or another scheme: nothing changes. Browsers keep using
-      the session.
+    Keys only count under API_PREFIX. Everywhere else the header is ignored, so a key works
+    for the API and nothing more: someone holding a leaked key can't open the site's pages,
+    such as the one that creates new keys, and revoking the leaked key locks them out.
+
+    On an API address:
+    - No Authorization header, or another scheme: nothing changes.
     - A valid key: request.user is the key's user, and request.api_key is the key.
     - A wrong or revoked key: a 401 straight away. The view is never called, and the
       request does not fall back to a session.
@@ -40,7 +47,8 @@ class ApiKeyAuthenticationMiddleware:
         # Code before get_response() runs on the way in.
         request.api_key = None
         scheme, _, raw_key = request.headers.get('Authorization', '').partition(' ')
-        if scheme.lower() == 'bearer':
+        # path_info is the address inside the site, so this holds under a URL prefix too.
+        if request.path_info.startswith(API_PREFIX) and scheme.lower() == 'bearer':
             api_key = ApiKey.find_active(raw_key.strip())
             if api_key is None:
                 return unauthorized('The API key is not valid, or it has been revoked.')

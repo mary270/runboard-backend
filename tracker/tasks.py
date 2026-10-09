@@ -12,6 +12,7 @@ from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core.management import call_command
+from django.db import transaction
 from django.utils import timezone
 
 from . import training
@@ -60,41 +61,79 @@ def train_run(self, job_id):
         result = training.fit(
             data_split, job.ml_model.layer_sizes, job.optimizer, job.learning_rate, job.max_epochs
         )
-        # create() calls Run.save(), which validates, and the signals update the project.
-        run = Run.objects.create(
-            project=job.project,
-            ml_model=job.ml_model,
-            name=job.run_name,
-            optimizer=job.optimizer,
-            learning_rate=job.learning_rate,
-            batch_size=training.BATCH_SIZE,
-            epochs=result.epochs,
-            accuracy=result.accuracy,
-            loss=result.loss,
-            notes=f'Trained in the background by job {job.pk} (Celery task {job.task_id}).',
-        )
     except SoftTimeLimitExceeded:
         logger.warning(
             'Job %s took longer than %s s and was stopped.', job.pk, settings.TRAINING_TIME_LIMIT
         )
-        job.status = TrainingJob.Status.FAILED
-        job.error = (
-            f'Training took longer than {settings.TRAINING_TIME_LIMIT} seconds and was stopped. '
-            'Try fewer epochs or a smaller network.'
+        return finish(
+            job,
+            TrainingJob.Status.FAILED,
+            error=(
+                f'Training took longer than {settings.TRAINING_TIME_LIMIT} seconds and was '
+                'stopped. Try fewer epochs or a smaller network.'
+            ),
         )
     except Exception as error:
         # Any failure is recorded on the job, so the page can show it instead of waiting
         # for ever. logger.exception() also writes the traceback to the worker's log.
         logger.exception('Job %s failed.', job.pk)
-        job.status = TrainingJob.Status.FAILED
-        job.error = str(error) or error.__class__.__name__
-    else:
-        logger.info('Job %s succeeded: %s at %.1f%%.', job.pk, run.name, run.accuracy)
-        job.status = TrainingJob.Status.SUCCEEDED
-        job.run = run
-    job.finished_at = timezone.now()
-    job.save(update_fields=['status', 'error', 'run', 'finished_at', 'updated_at'])
-    return job.status
+        return finish(job, TrainingJob.Status.FAILED, error=str(error) or error.__class__.__name__)
+
+    # Saving the run and finishing the job happen together, or not at all. If the job is no
+    # longer running (fail_stuck_jobs gave up on it while it trained), the run is not kept:
+    # the job's page already says it failed, and a run left behind would contradict it.
+    try:
+        with transaction.atomic():
+            # create() calls Run.save(), which validates, and the signals update the project.
+            run = Run.objects.create(
+                project=job.project,
+                ml_model=job.ml_model,
+                name=job.run_name,
+                optimizer=job.optimizer,
+                learning_rate=job.learning_rate,
+                batch_size=training.BATCH_SIZE,
+                epochs=result.epochs,
+                accuracy=result.accuracy,
+                loss=result.loss,
+                notes=f'Trained in the background by job {job.pk} (Celery task {job.task_id}).',
+            )
+            status = finish(job, TrainingJob.Status.SUCCEEDED, run=run)
+            if status != TrainingJob.Status.SUCCEEDED:
+                raise JobNoLongerRunning
+    except JobNoLongerRunning:
+        return status
+    except Exception as error:
+        logger.exception('Job %s failed while saving its run.', job.pk)
+        return finish(job, TrainingJob.Status.FAILED, error=str(error) or error.__class__.__name__)
+    logger.info('Job %s succeeded: %s at %.1f%%.', job.pk, run.name, run.accuracy)
+    return status
+
+
+class JobNoLongerRunning(Exception):
+    """Raised to roll back a finished run whose job was failed while it trained."""
+
+
+def finish(job, status, error='', run=None):
+    """Record the outcome, but only while the job is still running. Returns its status.
+
+    Like the claim at the start, this is one conditional UPDATE. Saving the copy loaded at
+    the start would overwrite whatever happened meanwhile, such as fail_stuck_jobs()
+    marking it failed, and turn a failed job back into a succeeded one.
+    """
+    now = timezone.now()
+    finished = TrainingJob.objects.filter(pk=job.pk, status=TrainingJob.Status.RUNNING).update(
+        status=status, error=error, run=run, finished_at=now, updated_at=now
+    )
+    if finished:
+        return status
+    current = TrainingJob.objects.filter(pk=job.pk).values_list('status', flat=True).first()
+    logger.warning(
+        'Job %s was no longer running (%s), so its outcome (%s) was not saved.',
+        job.pk,
+        current,
+        status,
+    )
+    return current
 
 
 @shared_task

@@ -14,9 +14,9 @@ from django.utils import timezone
 
 from accounts.models import ApiKey, User
 from config import ratelimit
-from config.ratelimit import client_ip, rate_limit
+from config.ratelimit import client_ip, login_username, rate_limit
 
-from . import tasks
+from . import tasks, training
 from .models import Run, TrainingJob
 from .tests import api_run_values, make_dataset, make_job, make_project
 
@@ -321,6 +321,27 @@ class ProductionSettingsTests(SimpleTestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def production_setting(self, name, **env):
+        result = self.manage(
+            'shell',
+            '-c',
+            f'from django.conf import settings; print(repr(getattr(settings, "{name}", None)))',
+            DJANGO_DEBUG='false',
+            DJANGO_SECRET_KEY='a-test-only-secret-that-is-long-enough-0123456789-abcdefghij',
+            DJANGO_ALLOWED_HOSTS='runboard.example.com',
+            **env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip().splitlines()[-1]
+
+    def test_the_proxy_https_header_is_trusted_only_when_asked(self):
+        self.assertEqual(self.production_setting('SECURE_PROXY_SSL_HEADER'), 'None')
+        self.assertEqual(
+            self.production_setting('SECURE_PROXY_SSL_HEADER', DJANGO_BEHIND_TLS_PROXY='true'),
+            "('HTTP_X_FORWARDED_PROTO', 'https')",
+        )
+        self.assertEqual(self.production_setting('SECURE_REDIRECT_EXEMPT'), "['^health/$']")
+
     def test_it_refuses_to_start_without_debug_and_with_the_development_key(self):
         result = self.manage(
             'check',
@@ -340,3 +361,145 @@ class ProductionSettingsTests(SimpleTestCase):
         result = self.manage('check', DJANGO_DEBUG='false', DJANGO_SECRET_KEY='change-me')
 
         self.assertIn('Set DJANGO_SECRET_KEY', result.stderr)
+
+
+class ClientIpTests(SimpleTestCase):
+    def ip(self, forwarded=None, remote='10.0.0.1'):
+        headers = {'REMOTE_ADDR': remote}
+        if forwarded is not None:
+            headers['HTTP_X_FORWARDED_FOR'] = forwarded
+        return client_ip(RequestFactory().get('/', **headers))
+
+    @override_settings(NUM_PROXIES=0)
+    def test_without_proxies_the_header_is_ignored_because_anyone_can_send_it(self):
+        self.assertEqual(self.ip('203.0.113.7'), '10.0.0.1')
+
+    @override_settings(NUM_PROXIES=1)
+    def test_behind_one_proxy_the_client_is_the_address_it_added(self):
+        self.assertEqual(self.ip('203.0.113.7'), '203.0.113.7')
+
+    @override_settings(NUM_PROXIES=1)
+    def test_a_faked_address_in_front_is_not_used(self):
+        self.assertEqual(self.ip('1.2.3.4, 203.0.113.7'), '203.0.113.7')
+
+    @override_settings(NUM_PROXIES=2)
+    def test_behind_two_proxies(self):
+        self.assertEqual(self.ip('9.9.9.9, 203.0.113.7, 10.1.1.1'), '203.0.113.7')
+
+    @override_settings(NUM_PROXIES=2)
+    def test_a_header_that_does_not_fit_falls_back_to_the_connection(self):
+        self.assertEqual(self.ip('203.0.113.7'), '10.0.0.1')
+        self.assertEqual(self.ip('not-an-ip, 10.1.1.1'), '10.0.0.1')
+
+
+@override_settings(NUM_PROXIES=1, RATE_LIMITS={'login': (3, 300)})
+class LoginLimitBehindAProxyTests(RateLimitTestCase):
+    def attempt(self, client_address, username='someone'):
+        return self.client.post(
+            reverse('accounts:login'),
+            {'username': username, 'password': 'wrong-password'},
+            REMOTE_ADDR='10.0.0.1',  # the proxy, for every request
+            HTTP_X_FORWARDED_FOR=client_address,
+        )
+
+    def test_each_visitor_behind_the_proxy_has_their_own_count(self):
+        for address in ('203.0.113.1', '203.0.113.2', '203.0.113.3'):
+            for _ in range(3):
+                self.assertEqual(self.attempt(address).status_code, 200)
+
+        with self.assertLogs('config.ratelimit', level='WARNING'):
+            self.assertEqual(self.attempt('203.0.113.1').status_code, 429)
+
+
+@override_settings(RATE_LIMITS={'login': (100, 300), 'login_user': (3, 900)})
+class LoginLimitPerUsernameTests(RateLimitTestCase):
+    def attempt(self, username, address):
+        return self.client.post(
+            reverse('accounts:login'),
+            {'username': username, 'password': 'wrong-password'},
+            REMOTE_ADDR=address,
+        )
+
+    def test_many_addresses_cannot_keep_guessing_one_account(self):
+        for number in range(3):
+            self.attempt('maryam', f'203.0.113.{number}')
+
+        with self.assertLogs('config.ratelimit', level='WARNING'):
+            response = self.attempt('MaryAm ', '203.0.113.99')
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(self.attempt('someone-else', '203.0.113.99').status_code, 200)
+
+    def test_the_username_is_not_stored_in_the_cache_key(self):
+        request = RequestFactory().post('/', {'username': 'Maryam'})
+
+        key = login_username(request)
+
+        self.assertNotIn('maryam', key)
+        self.assertEqual(key, login_username(RequestFactory().post('/', {'username': ' maryam'})))
+        self.assertIsNone(login_username(RequestFactory().post('/', {})))
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=True,
+    SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+    SECURE_REDIRECT_EXEMPT=[r'^health/$'],
+)
+class HttpsBehindAProxyTests(TestCase):
+    def test_a_request_the_proxy_received_over_https_is_not_redirected(self):
+        response = self.client.get(reverse('tracker:about'), HTTP_X_FORWARDED_PROTO='https')
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_plain_http_is_still_redirected_to_https(self):
+        response = self.client.get(reverse('tracker:about'))
+
+        self.assertEqual(response.status_code, 301)
+        self.assertTrue(response['Location'].startswith('https://'))
+
+    def test_the_health_check_answers_over_plain_http(self):
+        response = self.client.get(reverse('tracker:health'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['database'], 'ok')
+
+
+class SweeperDuringTrainingTests(TestCase):
+    def setUp(self):
+        self.project = make_project(dataset=make_dataset())
+        self.job = make_job(self.project)
+
+    def test_a_job_failed_by_the_sweeper_while_training_stays_failed_and_keeps_no_run(self):
+        def train_while_the_sweeper_gives_up(*args, **kwargs):
+            # While the network trains, the job looks stuck, and fail_stuck_jobs fails it.
+            TrainingJob.objects.filter(pk=self.job.pk).update(
+                started_at=timezone.now() - timedelta(seconds=settings.TRAINING_TIME_LIMIT * 2)
+            )
+            tasks.fail_stuck_jobs()
+            return training.Result(epochs=5, accuracy=97.0, loss=0.1)
+
+        with (
+            patch.object(tasks.training, 'fit', side_effect=train_while_the_sweeper_gives_up),
+            self.assertLogs('tracker.tasks', level='WARNING') as logs,
+        ):
+            result = tasks.train_run.apply(args=[self.job.pk]).get()
+
+        self.job.refresh_from_db()
+        self.assertEqual(result, TrainingJob.Status.FAILED)
+        self.assertEqual(self.job.status, TrainingJob.Status.FAILED)
+        self.assertIn('stopped responding', self.job.error)
+        self.assertIsNone(self.job.run)
+        self.assertFalse(Run.objects.exists())
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.run_count, 0)
+        self.assertIn('was no longer running', ''.join(logs.output))
+
+    def test_a_normal_job_still_finishes_with_its_run(self):
+        with patch.object(
+            tasks.training, 'fit', return_value=training.Result(epochs=5, accuracy=97.0, loss=0.1)
+        ):
+            tasks.train_run.apply(args=[self.job.pk])
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, TrainingJob.Status.SUCCEEDED)
+        self.assertEqual(self.job.run.accuracy, 97.0)

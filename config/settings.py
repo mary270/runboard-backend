@@ -212,6 +212,15 @@ if not DEBUG:
     # that has seen it refuses http until it runs out.
     SECURE_HSTS_SECONDS = int(os.environ.get('DJANGO_HSTS_SECONDS', '3600'))
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    # Behind a proxy or load balancer that ends TLS, every request reaches Django as plain
+    # http, so the redirect above would send it to https for ever. The proxy says what the
+    # visitor used in X-Forwarded-Proto. Trust it only when there really is such a proxy:
+    # otherwise anyone could send the header.
+    if os.environ.get('DJANGO_BEHIND_TLS_PROXY', 'false').lower() == 'true':
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    # Load balancers usually check /health/ over plain http. They need its 200 or 503, not
+    # a redirect. (The pattern is matched without the leading slash.)
+    SECURE_REDIRECT_EXEMPT = [r'^health/$']
     SECURE_HSTS_PRELOAD = os.environ.get('DJANGO_HSTS_PRELOAD', 'false').lower() == 'true'
     # Joining the browsers' preload list is hard to undo, so it is a decision for later.
     # Until then, the warning about it is silenced on purpose.
@@ -233,9 +242,14 @@ CACHES = {
     },
 }
 
+# How many proxies or load balancers in front of the site add to X-Forwarded-For. 0: none,
+# and the header is ignored. The rate limits count the real client behind them.
+NUM_PROXIES = int(os.environ.get('DJANGO_NUM_PROXIES', '0'))
+
 # (requests, seconds) per client. See config/ratelimit.py.
 RATE_LIMITS = {
     'login': (10, 300),  # login attempts per address, per 5 minutes
+    'login_user': (10, 900),  # login attempts per username, per 15 minutes
     'signup': (5, 3600),  # new accounts per address, per hour
     'api': (120, 60),  # API requests per key, per minute
 }

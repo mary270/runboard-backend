@@ -104,6 +104,8 @@ The defaults work for local development with no extra setup. To override them, c
 | `LOG_LEVEL` | How much is logged: `DEBUG`, `INFO`, `WARNING`, or `ERROR` | `INFO` |
 | `TRAINING_TIME_LIMIT` | The longest a training job may run, in seconds | `600` |
 | `TRAINING_QUEUE_TIMEOUT` | How long a job may wait for a worker, in seconds | `3600` |
+| `DJANGO_NUM_PROXIES` | How many proxies add to `X-Forwarded-For`, so the rate limits count the real client | `0` (header ignored) |
+| `DJANGO_BEHIND_TLS_PROXY` | `true` when a proxy ends TLS, so Django trusts `X-Forwarded-Proto` | `false` |
 | `DJANGO_SECURE_SSL_REDIRECT`, `DJANGO_HSTS_SECONDS`, `DJANGO_HSTS_PRELOAD` | https settings, used only when `DJANGO_DEBUG` is false | `true`, `3600`, `false` |
 
 ### Commands
@@ -787,10 +789,11 @@ The features above work when everything goes right. This part is about when it d
 | Limit | Counted per | Default | Stops |
 |---|---|---|---|
 | `login` | address | 10 attempts in 5 minutes | Guessing passwords |
+| `login_user` | username (lower-cased) | 10 attempts in 15 minutes | Guessing one account's password from many addresses |
 | `signup` | address | 5 accounts an hour | Creating accounts in a loop |
 | `api` | API key | 120 requests a minute | A broken script flooding the API |
 
-Only POSTs count for the login and sign-up pages: looking at the form is free. The limit is checked before the password, so a correct password doesn't get through once the limit is reached. The numbers are in `RATE_LIMITS` in the settings. The cache is `LocMemCache`, which is enough for one server process; several processes would share one count in Redis. The tests switch the limits off (`TESTING` in the settings), and the rate limit tests switch them back on with `override_settings`.
+Only POSTs count for the login and sign-up pages: looking at the form is free. The limit is checked before the password, so a correct password doesn't get through once the limit is reached. The numbers are in `RATE_LIMITS` in the settings. **Behind a proxy**, every request seems to come from the proxy, so a limit per address would be one shared limit for the whole site, and anyone could lock everyone out. Set `DJANGO_NUM_PROXIES` to the number of proxies in front of the site: each one adds the address it got the request from to `X-Forwarded-For`, and `client_ip()` takes the real client from the entries those trusted proxies wrote, never from the part the client could fake. The cache is `LocMemCache`, which is enough for one server process; several processes would share one count in Redis. The tests switch the limits off (`TESTING` in the settings), and the rate limit tests switch them back on with `override_settings`.
 
 ### Logging
 
@@ -806,6 +809,7 @@ Django's own `django.request` logger already logs every 4xx and 5xx answer. Duri
 
 ### Training jobs that can't get stuck
 
+- **Finishing a job is a conditional `UPDATE` too**, which only matches while the job is still running. If `fail_stuck_jobs` gave up on it while it trained, the task's late result is not saved over that, and the run it made is rolled back with it (both happen in one transaction), so the page never says "failed" next to a run that exists.
 - **Claiming a job is one `UPDATE`** that only matches while the job is still queued: `filter(status=QUEUED).update(status=RUNNING)`. If a message arrives twice, or two workers get it at once, only one of them changes a row and trains. Reading the job and then saving it could let both start.
 - **A time limit**: the task has `soft_time_limit` (10 minutes by default, `TRAINING_TIME_LIMIT`). Past it, Celery raises `SoftTimeLimitExceeded` inside the task, which records "Training took longer than 600 seconds" on the job. `time_limit` is the hard stop, 30 seconds later.
 - **A sweeper**: Celery can only enforce time limits with its default pool, not with `--pool=solo` on Windows, and a worker can also just die. So `fail_stuck_jobs`, run by beat every 10 minutes, fails jobs that have been running past the limit or queued for over an hour (`TRAINING_QUEUE_TIMEOUT`), with a reason on the page.
@@ -820,6 +824,7 @@ Django's own `django.request` logger already logs every 4xx and 5xx answer. Duri
 With `DJANGO_DEBUG=false` the site is treated as public:
 
 - It **refuses to start** with the development secret key, the `change-me` placeholder from `.env.example`, or any key under 50 characters, with a message that says how to make one.
+- Behind a proxy or load balancer that ends TLS, set `DJANGO_BEHIND_TLS_PROXY=true`, so Django trusts its `X-Forwarded-Proto` header. Without it, every request looks like plain http and the https redirect loops for ever (`check --deploy` can't see this). `/health/` is exempt from the redirect, because load balancers check it over http.
 - It redirects http to https, sends cookies only over https, and sends HSTS (an hour by default, `DJANGO_HSTS_SECONDS`; joining the browsers' preload list is left as a decision for later).
 - Emails are sent over SMTP instead of being printed.
 

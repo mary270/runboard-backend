@@ -6,13 +6,15 @@ from django.contrib.auth.signals import user_logged_in, user_login_failed
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
+from config.ratelimit import client_ip
+
 from .roles import ADMIN, DEFAULT_ROLE
 
 logger = logging.getLogger(__name__)
 
 
 def _address(request):
-    return request.META.get('REMOTE_ADDR') if request is not None else None
+    return client_ip(request) if request is not None else None
 
 
 @receiver(user_logged_in, dispatch_uid='log_login')

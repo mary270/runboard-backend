@@ -13,6 +13,8 @@ import logging
 from django.http import JsonResponse
 from django.utils import timezone
 
+from config.ratelimit import client_ip
+
 from .models import ApiKey
 
 logger = logging.getLogger(__name__)
@@ -59,7 +61,7 @@ class ApiKeyAuthenticationMiddleware:
                 logger.warning(
                     'Refused an API key starting %r from %s.',
                     raw_key.strip()[:10],
-                    request.META.get('REMOTE_ADDR'),
+                    client_ip(request),
                 )
                 return unauthorized('The API key is not valid, or it has been revoked.')
             # update() on a filter writes one column without loading or saving the row.

@@ -14,6 +14,8 @@ The count uses fixed windows: the period is cut into slots (minute 0-1, 1-2, ...
 slot has its own counter, which the cache forgets when the slot is over.
 """
 
+import hashlib
+import ipaddress
 import logging
 import time
 from functools import wraps
@@ -29,11 +31,38 @@ logger = logging.getLogger(__name__)
 def client_ip(request):
     """The address the request came from.
 
-    Behind a proxy every request comes from the proxy, and the real address is in a header
-    such as X-Forwarded-For. That header can be faked by anyone, so it is only trusted
-    when the deployment says so (not needed for this project yet).
+    Behind a proxy or load balancer, REMOTE_ADDR is the proxy's address for every request,
+    so a limit per address would be one limit for the whole site. Each proxy adds the
+    address it received the request from to the end of X-Forwarded-For. With NUM_PROXIES
+    trusted proxies, the last NUM_PROXIES entries were written by them, and the first of
+    those is the real client. Anything further left came from the client and can be faked,
+    so it is never used. Without NUM_PROXIES the header is ignored.
     """
+    proxies = settings.NUM_PROXIES
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    if proxies and forwarded:
+        addresses = [address.strip() for address in forwarded.split(',') if address.strip()]
+        if len(addresses) >= proxies:
+            candidate = addresses[-proxies]
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                pass
+            else:
+                return candidate
     return request.META.get('REMOTE_ADDR') or 'unknown'
+
+
+def login_username(request):
+    """The username being tried, lower-cased, so one account has one count.
+
+    A limit per address alone lets someone with many addresses keep guessing one account's
+    password. The name is hashed for the cache key. No username means nothing to count.
+    """
+    name = request.POST.get('username', '').strip().lower()
+    if not name:
+        return None
+    return 'user-' + hashlib.sha256(name.encode()).hexdigest()[:32]
 
 
 def api_key_id(request):
@@ -56,7 +85,9 @@ def too_many_requests(request, retry_after):
 
 
 def rate_limit(name, key, methods=None):
-    """A view decorator. key(request) names the client; methods limits which are counted."""
+    """A view decorator. key(request) names the client (None: not counted); methods limits
+    which methods are counted.
+    """
 
     def decorator(view):
         @wraps(view)
@@ -65,10 +96,13 @@ def rate_limit(name, key, methods=None):
             if limit is None or (methods and request.method not in methods):
                 return view(request, *args, **kwargs)
 
+            identity = key(request)
+            if identity is None:
+                return view(request, *args, **kwargs)
             count, period = limit
             now = time.time()
             window = int(now // period)
-            cache_key = f'ratelimit:{name}:{key(request)}:{window}'
+            cache_key = f'ratelimit:{name}:{identity}:{window}'
             cache = caches['ratelimit']
             # add() only sets the key if it isn't there yet, so the first request of a
             # window starts the counter, and incr() adds one in a single cache operation.
@@ -84,7 +118,7 @@ def rate_limit(name, key, methods=None):
                 logger.warning(
                     'Rate limit "%s" reached by %s (%s requests in %s s).',
                     name,
-                    key(request),
+                    identity,
                     used,
                     period,
                 )

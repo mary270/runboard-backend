@@ -29,6 +29,7 @@ from django.db.models.signals import post_delete, post_save, pre_save
 from django.http import HttpResponse
 from django.template import Context, Template, TemplateSyntaxError
 from django.template.loader import render_to_string
+from django.template.response import TemplateResponse
 from django.test import (
     Client,
     LiveServerTestCase,
@@ -44,7 +45,7 @@ from kombu import pools as kombu_pools
 from accounts.models import ApiKey
 from config.celery import app as celery_app
 
-from . import signals, tasks, training, views
+from . import decorators, signals, tasks, training, views
 from .comparison import compare_runs
 from .decorators import redirect_on, server_timing
 from .exceptions import IncompatibleRunsError, InvalidComparisonRequest, RunBoardError
@@ -2907,7 +2908,7 @@ def with_messages(request):
     return request
 
 
-class ServerTimingDecoratorTests(SimpleTestCase):
+class ServerTimingDecoratorTests(TestCase):
     def test_it_adds_the_header_and_keeps_the_response(self):
         @server_timing
         def view(request):
@@ -2916,6 +2917,44 @@ class ServerTimingDecoratorTests(SimpleTestCase):
         response = view(RequestFactory().get('/'))
 
         self.assertEqual(response.content, b'hello')
+        self.assertRegex(response['Server-Timing'], r'^view;dur=\d+\.\d$')
+
+    def test_a_template_response_is_timed_after_it_is_rendered(self):
+        @server_timing
+        def view(request):
+            return TemplateResponse(request, 'tracker/about.html')
+
+        response = view(RequestFactory().get('/'))
+
+        self.assertFalse(response.is_rendered)
+        self.assertNotIn('Server-Timing', response)
+        response.render()
+        self.assertRegex(response['Server-Timing'], r'^view;dur=\d+\.\d$')
+
+    def test_the_time_includes_rendering_the_template(self):
+        # A fake clock: 0 s when the view starts, 1 s when it returns, 3 s after rendering.
+        clock = [0.0]
+
+        @server_timing
+        def view(request):
+            response = TemplateResponse(request, 'tracker/about.html')
+            # Registered before the decorator's own callback, so it runs first.
+            response.add_post_render_callback(lambda rendered: clock.__setitem__(0, 3.0))
+            clock[0] = 1.0
+            return response
+
+        with patch.object(decorators.time, 'perf_counter', side_effect=lambda: clock[0]):
+            response = view(RequestFactory().get('/')).render()
+
+        self.assertEqual(response['Server-Timing'], 'view;dur=3000.0')
+
+    def test_the_run_list_header_is_sent_after_rendering(self):
+        user = User.objects.create_user(username='timing-user', password='a-strong-passphrase')
+        self.client.force_login(user)
+
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertTrue(response.is_rendered)
         self.assertRegex(response['Server-Timing'], r'^view;dur=\d+\.\d$')
 
     def test_wraps_keeps_the_views_name_and_docstring(self):

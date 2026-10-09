@@ -12,7 +12,6 @@ from django.urls import reverse
 from tracker.models import Run
 from tracker.tests import make_dataset, make_job, make_project, make_run
 
-from . import roles
 from .models import ApiKey, User
 from .roles import ADMIN, RESEARCHER, REVIEWER, assign_role, role_of, setup_roles
 
@@ -46,13 +45,17 @@ class RoleSetupTests(TestCase):
             permissions, {'view_project', 'view_run', 'view_trainingjob', 'view_all_runs'}
         )
 
-    def test_an_admin_has_every_permission_of_the_apps(self):
+    def test_an_admin_manages_the_tracker_and_users_but_not_permissions(self):
+        group = Group.objects.get(name=ADMIN)
         permissions = codenames(ADMIN)
 
-        for codename in ('view_all_runs', 'delete_project', 'change_user', 'change_group'):
+        tracker = Permission.objects.filter(content_type__app_label='tracker')
+        self.assertTrue(set(tracker).issubset(group.permissions.all()))
+        for codename in ('view_all_runs', 'delete_project', 'change_user', 'add_user'):
             self.assertIn(codename, permissions)
-        expected = Permission.objects.filter(content_type__app_label__in=roles.ADMIN_APPS)
-        self.assertEqual(len(permissions), expected.count())
+        self.assertFalse(group.permissions.filter(content_type__app_label='auth').exists())
+        self.assertFalse(any(codename.endswith('_permission') for codename in permissions))
+        self.assertNotIn('change_group', permissions)
 
     def test_running_it_again_puts_back_a_permission_removed_by_hand(self):
         reviewer = Group.objects.get(name=REVIEWER)
@@ -367,3 +370,99 @@ class NoRoleTests(TestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertContains(response, 'Your role (none)', status_code=403)
+
+
+class UserAdminRoleTests(TestCase):
+    """The role is chosen in the user admin, and an Admin can't grant itself more."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user(username='site-admin', password=PASSWORD)
+        assign_role(self.admin, ADMIN)
+        self.client.force_login(self.admin)
+        self.researcher = User.objects.create_user(username='amina', password=PASSWORD)
+
+    def change_url(self, user):
+        return reverse('admin:accounts_user_change', args=[user.pk])
+
+    def post_user(self, user, **changes):
+        values = {
+            'username': user.username,
+            'first_name': '',
+            'last_name': '',
+            'email': '',
+            'display_name': '',
+            'institution': '',
+            'bio': '',
+            'role': user.role,
+            'is_active': 'on',
+        }
+        values.update(changes)
+        return self.client.post(self.change_url(user), values)
+
+    def test_the_form_has_one_role_choice_and_no_groups_or_permissions(self):
+        form = self.client.get(self.change_url(self.researcher)).context['adminform'].form
+
+        self.assertIn('role', form.fields)
+        self.assertEqual(form.fields['role'].initial, RESEARCHER)
+        self.assertNotIn('groups', form.fields)
+        self.assertNotIn('user_permissions', form.fields)
+
+    def test_making_someone_an_admin_gives_them_the_admin_site_and_taking_it_back(self):
+        self.post_user(self.researcher, role=ADMIN)
+        self.researcher.refresh_from_db()
+        self.assertEqual(self.researcher.role, ADMIN)
+        self.assertTrue(self.researcher.is_staff)
+        self.client.force_login(self.researcher)
+        self.assertEqual(self.client.get(reverse('admin:index')).status_code, 200)
+
+        self.client.force_login(self.admin)
+        self.post_user(self.researcher, role=RESEARCHER)
+        self.researcher.refresh_from_db()
+        self.assertEqual(list(self.researcher.groups.values_list('name', flat=True)), [RESEARCHER])
+        self.assertFalse(self.researcher.is_staff)
+
+    def test_an_admin_cannot_make_themselves_a_superuser(self):
+        response = self.post_user(self.admin, role=ADMIN, is_superuser='on')
+
+        self.assertEqual(response.status_code, 302)
+        self.admin.refresh_from_db()
+        self.assertFalse(self.admin.is_superuser)
+        self.assertEqual(self.admin.role, ADMIN)
+
+    def test_an_admin_cannot_change_or_take_over_a_superuser(self):
+        boss = User.objects.create_superuser(username='boss', password=PASSWORD)
+
+        response = self.post_user(boss, role=ADMIN, email='mine@example.com')
+        password_page = self.client.get(reverse('admin:auth_user_password_change', args=[boss.pk]))
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(password_page.status_code, 403)
+        boss.refresh_from_db()
+        self.assertEqual(boss.email, '')
+
+    def test_a_superuser_can_still_grant_superuser(self):
+        boss = User.objects.create_superuser(username='boss', password=PASSWORD)
+        self.client.force_login(boss)
+
+        self.post_user(self.researcher, role=RESEARCHER, is_superuser='on')
+
+        self.researcher.refresh_from_db()
+        self.assertTrue(self.researcher.is_superuser)
+
+    def test_adding_a_user_in_the_admin_gives_the_chosen_role(self):
+        self.client.post(
+            reverse('admin:accounts_user_add'),
+            {
+                'username': 'dr-khan',
+                'usable_password': 'true',
+                'password1': PASSWORD,
+                'password2': PASSWORD,
+                'display_name': '',
+                'institution': '',
+                'role': REVIEWER,
+            },
+        )
+
+        supervisor = User.objects.get(username='dr-khan')
+        self.assertEqual(supervisor.role, REVIEWER)
+        self.assertFalse(supervisor.is_staff)

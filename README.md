@@ -448,7 +448,7 @@ Every user has one role, and the role decides what they can do:
 |---|---|---|
 | **Researcher** | Everyone who signs up | Work on their own projects, runs, and training jobs |
 | **Reviewer** | A supervisor or mentor | Read **everyone's** projects, runs, and jobs, and change nothing |
-| **Admin** | Whoever runs the site | Everything, plus the admin site, where they give people roles |
+| **Admin** | Whoever runs the site | All the tracker data in the admin site, and give people roles. Not a superuser: it can't change permissions or groups, or make anyone a superuser |
 
 **How it's built.** Django's own permission system does the work:
 
@@ -460,7 +460,7 @@ Every user has one role, and the role decides what they can do:
 
 **403 or 404?** A Reviewer who opens an edit page gets a **403**: they can see the run, so its existence is no secret, they just aren't allowed to change it. Someone opening another user's private run still gets a **404**, so they don't learn that it exists.
 
-**Changing a role.** In the admin site, or from the terminal:
+**Changing a role.** In the admin site, the user page has one **Role** choice instead of the groups and permissions boxes, and saving it goes through `assign_role()`, so `is_staff` follows the role and a user never has two roles. A user who isn't a superuser can't tick `is_superuser`, or change or delete a superuser's account (which would let them reset its password). From the terminal:
 
 ```bash
 python manage.py set_role maryam reviewer

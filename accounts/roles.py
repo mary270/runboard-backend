@@ -7,7 +7,9 @@ one more, view_all_runs.
 
 - Researcher: their own projects, runs and training jobs. Everyone who signs up.
 - Reviewer: reads everything, from every user, and changes nothing. For a supervisor.
-- Admin: everything, and the admin site, where people are given their roles.
+- Admin: all the tracker data, and the admin site, where people are given their roles.
+  Admin is not superuser: it can't change permissions or groups, or make anyone a
+  superuser, so the role can't grant itself more. Superusers (createsuperuser) can.
 
 The groups are created after every `migrate` (setup_roles below), so they always match
 this file.
@@ -39,13 +41,24 @@ WRITE = [
 ]
 SEE_EVERYONE = ['tracker.view_all_runs']
 
+# Managing users in the admin site. Nothing from the auth app: with change_group or the
+# *_permission permissions, an Admin could give a role (or itself) anything.
+MANAGE_USERS = [
+    'accounts.view_user',
+    'accounts.add_user',
+    'accounts.change_user',
+    'accounts.delete_user',
+    'accounts.view_apikey',
+]
+
 ROLE_PERMISSIONS = {
     RESEARCHER: READ + WRITE,
     REVIEWER: READ + SEE_EVERYONE,
-    # Admin gets every permission of these apps, see setup_roles().
-    ADMIN: None,
+    # Admin also gets every permission of the tracker app, see setup_roles().
+    ADMIN: MANAGE_USERS,
 }
-ADMIN_APPS = ('tracker', 'accounts', 'auth')
+# The apps whose permissions must exist before the groups are set up.
+PERMISSION_APPS = ('tracker', 'accounts', 'auth')
 
 
 def _permissions(names):
@@ -64,15 +77,14 @@ def setup_roles(**kwargs):
     app, so the tracker's may not exist yet when this runs. create_permissions() makes
     sure they do. It is safe to run any number of times.
     """
-    for label in ADMIN_APPS:
+    for label in PERMISSION_APPS:
         create_permissions(apps.get_app_config(label), verbosity=0)
 
     for role, names in ROLE_PERMISSIONS.items():
         group, _ = Group.objects.get_or_create(name=role)
-        if names is None:
-            permissions = Permission.objects.filter(content_type__app_label__in=ADMIN_APPS)
-        else:
-            permissions = _permissions(names)
+        permissions = _permissions(names)
+        if role == ADMIN:
+            permissions += list(Permission.objects.filter(content_type__app_label='tracker'))
         group.permissions.set(permissions)
 
 

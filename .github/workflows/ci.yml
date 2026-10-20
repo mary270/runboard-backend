@@ -16,6 +16,10 @@ jobs:
   checks:
     name: Lint and test
     runs-on: ubuntu-latest
+    # DEBUG is off by default, which needs a real secret key. CI is a development
+    # environment, so it turns DEBUG on like .env.example does.
+    env:
+      DJANGO_DEBUG: 'true'
 
     steps:
       - uses: actions/checkout@v4

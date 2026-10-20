@@ -30,8 +30,10 @@ load_dotenv(BASE_DIR / '.env')
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: don't run with debug turned on in production!
-# DEBUG comes first, because the secret key below depends on it.
-DEBUG = os.environ.get('DJANGO_DEBUG', 'true').lower() == 'true'
+# DEBUG comes first, because the secret key below depends on it. It is off unless
+# DJANGO_DEBUG=true is set (.env.example sets it for local development), so a server
+# started without its settings is safe: no debug pages, and no public secret key.
+DEBUG = os.environ.get('DJANGO_DEBUG', 'false').lower() == 'true'
 
 # True while `python manage.py test` runs. Used below to keep the test output quiet and to
 # switch the rate limits off (the tests for them switch them back on).

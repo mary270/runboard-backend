@@ -54,6 +54,17 @@ class AdminSiteTests(TestCase):
         self.assertContains(response, 'listed-user')
 
 
+def dotenv_setting_names():
+    """The DJANGO_ settings a developer's .env can hold, from .env.example."""
+    example = settings.BASE_DIR / '.env.example'
+    names = []
+    for line in example.read_text(encoding='utf-8').splitlines():
+        name = line.lstrip('# ').split('=', 1)[0].strip()
+        if '=' in line and name.startswith('DJANGO_'):
+            names.append(name)
+    return names
+
+
 class SecretKeySettingsTests(SimpleTestCase):
     """Start Django in a separate process, with the settings a server would have."""
 
@@ -61,6 +72,12 @@ class SecretKeySettingsTests(SimpleTestCase):
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith('DJANGO_')
         }
+        # settings.py calls load_dotenv(), which would refill the DJANGO_ settings from the
+        # developer's own .env. It never overrides a variable that is already set, even to
+        # an empty string, so every DJANGO_ setting .env.example lists is set to '' here,
+        # unless the test gives its own value.
+        for name in dotenv_setting_names():
+            environment[name] = ''
         environment.update(env)
         return subprocess.run(
             [sys.executable, 'manage.py', 'check'],
@@ -81,6 +98,17 @@ class SecretKeySettingsTests(SimpleTestCase):
         result = self.check(DJANGO_DEBUG='false', DJANGO_SECRET_KEY='a-test-only-key-' + 'x' * 40)
 
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_debug_is_off_when_nothing_is_set(self):
+        result = self.check()
+
+        # No DJANGO_DEBUG and no key: debug stays off, so the app refuses to start.
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Set DJANGO_SECRET_KEY when DJANGO_DEBUG is false', result.stderr)
+
+    def test_a_developers_env_file_cannot_leak_into_these_checks(self):
+        self.assertIn('DJANGO_SECRET_KEY', dotenv_setting_names())
+        self.assertIn('DJANGO_DEBUG', dotenv_setting_names())
 
     def test_in_development_the_fallback_key_is_allowed(self):
         result = self.check(DJANGO_DEBUG='true')

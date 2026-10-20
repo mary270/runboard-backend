@@ -26,6 +26,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
 
 
+def env(name, default):
+    """A setting from the environment. An empty value counts as not set, so a blank line
+    in a deployment's configuration falls back to the default instead of breaking it."""
+    return os.environ.get(name, '').strip() or default
+
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
@@ -62,7 +68,7 @@ elif not SECRET_KEY:
 
 ALLOWED_HOSTS = [
     host.strip()
-    for host in os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+    for host in env('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
     if host.strip()
 ]
 
@@ -207,23 +213,23 @@ MAILERS = {
 
 if not DEBUG:
     # Send http to https, and only send the session and CSRF cookies over https.
-    SECURE_SSL_REDIRECT = os.environ.get('DJANGO_SECURE_SSL_REDIRECT', 'true').lower() == 'true'
+    SECURE_SSL_REDIRECT = env('DJANGO_SECURE_SSL_REDIRECT', 'true').lower() == 'true'
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
     # HSTS tells browsers to use https only, for this many seconds. Start small: a browser
     # that has seen it refuses http until it runs out.
-    SECURE_HSTS_SECONDS = int(os.environ.get('DJANGO_HSTS_SECONDS', '3600'))
+    SECURE_HSTS_SECONDS = int(env('DJANGO_HSTS_SECONDS', '3600'))
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     # Behind a proxy or load balancer that ends TLS, every request reaches Django as plain
     # http, so the redirect above would send it to https for ever. The proxy says what the
     # visitor used in X-Forwarded-Proto. Trust it only when there really is such a proxy:
     # otherwise anyone could send the header.
-    if os.environ.get('DJANGO_BEHIND_TLS_PROXY', 'false').lower() == 'true':
+    if env('DJANGO_BEHIND_TLS_PROXY', 'false').lower() == 'true':
         SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     # Load balancers usually check /health/ over plain http. They need its 200 or 503, not
     # a redirect. (The pattern is matched without the leading slash.)
     SECURE_REDIRECT_EXEMPT = [r'^health/$']
-    SECURE_HSTS_PRELOAD = os.environ.get('DJANGO_HSTS_PRELOAD', 'false').lower() == 'true'
+    SECURE_HSTS_PRELOAD = env('DJANGO_HSTS_PRELOAD', 'false').lower() == 'true'
     # Joining the browsers' preload list is hard to undo, so it is a decision for later.
     # Until then, the warning about it is silenced on purpose.
     if not SECURE_HSTS_PRELOAD:
@@ -246,12 +252,13 @@ CACHES = {
 
 # How many proxies or load balancers in front of the site add to X-Forwarded-For. 0: none,
 # and the header is ignored. The rate limits count the real client behind them.
-NUM_PROXIES = int(os.environ.get('DJANGO_NUM_PROXIES', '0'))
+NUM_PROXIES = int(env('DJANGO_NUM_PROXIES', '0'))
 
 # (requests, seconds) per client. See config/ratelimit.py.
 RATE_LIMITS = {
     'login': (10, 300),  # login attempts per address, per 5 minutes
-    'login_user': (10, 900),  # login attempts per username, per 15 minutes
+    'login_user': (10, 900),  # login attempts per username from one address, per 15 minutes
+    'login_failures': (50, 3600),  # failed logins per account from any address, per hour
     'signup': (5, 3600),  # new accounts per address, per hour
     'api': (120, 60),  # API requests per key, per minute
 }

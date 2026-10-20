@@ -793,7 +793,8 @@ The features above work when everything goes right. This part is about when it d
 | Limit | Counted per | Default | Stops |
 |---|---|---|---|
 | `login` | address | 10 attempts in 5 minutes | Guessing passwords |
-| `login_user` | username (lower-cased) | 10 attempts in 15 minutes | Guessing one account's password from many addresses |
+| `login_user` | username (lower-cased) and address | 10 attempts in 15 minutes | Guessing one account's password from one address. Keyed on the address too, so nobody can lock another user out by trying their username |
+| `login_failures` | username, any address, **failed** logins only | 50 in an hour | Guessing one account's password from many addresses. Much looser, and a correct password never counts |
 | `signup` | address | 5 accounts an hour | Creating accounts in a loop |
 | `api` | API key | 120 requests a minute | A broken script flooding the API |
 

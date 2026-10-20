@@ -10,17 +10,22 @@ from django.views import View
 from django.views.decorators.cache import never_cache
 from django.views.generic import CreateView, DetailView, FormView, UpdateView
 
-from config.ratelimit import client_ip, login_username, rate_limit
+from config.ratelimit import client_ip, limit_failed_logins, login_account_and_ip, rate_limit
 from tracker.models import Run
 
 from .forms import ApiKeyForm, LoginForm, ProfileForm, SignUpForm
 from .models import ApiKey, User
 
 
-# Only POSTs count: looking at the form is free, trying a password is not. Two limits: one
-# per address, and one per username, so many addresses can't keep guessing one account.
+# Only POSTs count: looking at the form is free, trying a password is not. Three limits:
+# per address; per username from that address (so nobody can lock another user out); and a
+# loose backstop per account that counts only failed logins (so many addresses can't keep
+# guessing one account's password).
 @method_decorator(rate_limit('login', key=client_ip, methods=['POST']), name='dispatch')
-@method_decorator(rate_limit('login_user', key=login_username, methods=['POST']), name='dispatch')
+@method_decorator(
+    rate_limit('login_user', key=login_account_and_ip, methods=['POST']), name='dispatch'
+)
+@method_decorator(limit_failed_logins, name='dispatch')
 class LoginView(SuccessMessageMixin, auth_views.LoginView):
     """Show the login form and log the user in.
 

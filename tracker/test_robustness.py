@@ -13,8 +13,9 @@ from django.urls import reverse
 from django.utils import timezone
 
 from accounts.models import ApiKey, User
+from accounts.tests import dotenv_setting_names
 from config import ratelimit
-from config.ratelimit import client_ip, login_username, rate_limit
+from config.ratelimit import client_ip, login_account_and_ip, rate_limit
 
 from . import tasks, training
 from .models import Run, TrainingJob
@@ -305,6 +306,9 @@ class ProductionSettingsTests(SimpleTestCase):
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith('DJANGO_')
         }
+        # load_dotenv() would refill these from a developer's .env (see accounts/tests.py).
+        for name in dotenv_setting_names():
+            environment[name] = ''
         environment.update(env)
         return subprocess.run(
             [sys.executable, 'manage.py', *args],
@@ -420,31 +424,86 @@ class LoginLimitBehindAProxyTests(RateLimitTestCase):
 
 @override_settings(RATE_LIMITS={'login': (100, 300), 'login_user': (3, 900)})
 class LoginLimitPerUsernameTests(RateLimitTestCase):
-    def attempt(self, username, address):
+    def setUp(self):
+        super().setUp()
+        User.objects.create_user(username='maryam', password=PASSWORD)
+
+    def attempt(self, username, address, password='wrong-password'):
         return self.client.post(
             reverse('accounts:login'),
-            {'username': username, 'password': 'wrong-password'},
+            {'username': username, 'password': password},
             REMOTE_ADDR=address,
         )
 
-    def test_many_addresses_cannot_keep_guessing_one_account(self):
-        for number in range(3):
-            self.attempt('maryam', f'203.0.113.{number}')
+    def test_an_attacker_cannot_lock_the_owner_out(self):
+        for _ in range(3):
+            self.attempt('maryam', '203.0.113.66')
+        with self.assertLogs('config.ratelimit', level='WARNING'):
+            self.assertEqual(self.attempt('maryam', '203.0.113.66').status_code, 429)
+
+        # The owner, from their own address, with the right password.
+        response = self.attempt('maryam', '198.51.100.7', password=PASSWORD)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('_auth_user_id', self.client.session)
+
+    def test_one_address_is_limited_for_one_username_whatever_its_case(self):
+        for _ in range(3):
+            self.attempt('maryam', '203.0.113.1')
 
         with self.assertLogs('config.ratelimit', level='WARNING'):
-            response = self.attempt('MaryAm ', '203.0.113.99')
+            response = self.attempt('MaryAm ', '203.0.113.1')
 
         self.assertEqual(response.status_code, 429)
-        self.assertEqual(self.attempt('someone-else', '203.0.113.99').status_code, 200)
+        self.assertEqual(self.attempt('someone-else', '203.0.113.1').status_code, 200)
 
-    def test_the_username_is_not_stored_in_the_cache_key(self):
-        request = RequestFactory().post('/', {'username': 'Maryam'})
+    def test_the_key_holds_the_address_but_not_the_username(self):
+        request = RequestFactory().post('/', {'username': 'Maryam'}, REMOTE_ADDR='10.0.0.5')
 
-        key = login_username(request)
+        key = login_account_and_ip(request)
 
-        self.assertNotIn('maryam', key)
-        self.assertEqual(key, login_username(RequestFactory().post('/', {'username': ' maryam'})))
-        self.assertIsNone(login_username(RequestFactory().post('/', {})))
+        self.assertNotIn('maryam', key.lower())
+        self.assertTrue(key.endswith('-ip-10.0.0.5'))
+        same = RequestFactory().post('/', {'username': ' maryam'}, REMOTE_ADDR='10.0.0.5')
+        self.assertEqual(key, login_account_and_ip(same))
+        self.assertIsNone(login_account_and_ip(RequestFactory().post('/', {})))
+
+
+@override_settings(RATE_LIMITS={'login_failures': (3, 3600)})
+class FailedLoginBackstopTests(RateLimitTestCase):
+    def setUp(self):
+        super().setUp()
+        User.objects.create_user(username='maryam', password=PASSWORD)
+
+    def attempt(self, address, password='wrong-password', username='maryam'):
+        return self.client.post(
+            reverse('accounts:login'),
+            {'username': username, 'password': password},
+            REMOTE_ADDR=address,
+        )
+
+    def test_many_addresses_failing_one_account_are_stopped(self):
+        for number in range(3):
+            self.attempt(f'203.0.113.{number}')
+
+        with self.assertLogs('config.ratelimit', level='WARNING'):
+            response = self.attempt('203.0.113.99')
+
+        self.assertEqual(response.status_code, 429)
+
+    def test_successful_logins_are_not_counted(self):
+        for number in range(5):
+            response = self.attempt(f'198.51.100.{number}', password=PASSWORD)
+            self.assertEqual(response.status_code, 302)
+            self.client.logout()
+
+    def test_another_accounts_failures_do_not_count(self):
+        for number in range(3):
+            self.attempt(f'203.0.113.{number}', username='someone-else')
+
+        response = self.attempt('198.51.100.1', password=PASSWORD)
+
+        self.assertEqual(response.status_code, 302)
 
 
 @override_settings(

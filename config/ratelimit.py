@@ -53,16 +53,26 @@ def client_ip(request):
     return request.META.get('REMOTE_ADDR') or 'unknown'
 
 
-def login_username(request):
-    """The username being tried, lower-cased, so one account has one count.
+def login_account(request):
+    """The account being tried: the lower-cased username, hashed for the cache key.
 
-    A limit per address alone lets someone with many addresses keep guessing one account's
-    password. The name is hashed for the cache key. No username means nothing to count.
+    No username means nothing to count.
     """
     name = request.POST.get('username', '').strip().lower()
     if not name:
         return None
     return 'user-' + hashlib.sha256(name.encode()).hexdigest()[:32]
+
+
+def login_account_and_ip(request):
+    """The account being tried, from this address.
+
+    Counting per username alone would let anyone who knows a username keep its owner
+    locked out, by sending wrong passwords for it. Counted per username and address, the
+    tries only limit the address they come from.
+    """
+    account = login_account(request)
+    return None if account is None else f'{account}-ip-{client_ip(request)}'
 
 
 def api_key_id(request):
@@ -84,6 +94,62 @@ def too_many_requests(request, retry_after):
     return response
 
 
+def _cache_key(name, identity, period, now):
+    return f'ratelimit:{name}:{identity}:{int(now // period)}'
+
+
+def _retry_after(period, now):
+    return max(1, int((int(now // period) + 1) * period - now))
+
+
+def count_failed_login(request):
+    """Count one failed login for the account, from any address.
+
+    Called from the user_login_failed signal, so only real failures count: a correct
+    password never adds to it.
+    """
+    limit = settings.RATE_LIMITS.get('login_failures')
+    account = login_account(request)
+    if limit is None or account is None:
+        return
+    _count, period = limit
+    cache_key = _cache_key('login_failures', account, period, time.time())
+    cache = caches['ratelimit']
+    cache.add(cache_key, 0, timeout=period)
+    try:
+        cache.incr(cache_key)
+    except ValueError:
+        cache.set(cache_key, 1, timeout=period)
+
+
+def limit_failed_logins(view):
+    """A per-account backstop: refuse logins to an account that failed too often.
+
+    It is much looser than the per-address limits (RATE_LIMITS['login_failures']) and
+    counts only failures, so mistyping never gets near it. It stops someone with many
+    addresses from guessing one account's password.
+    """
+
+    @wraps(view)
+    def wrapper(request, *args, **kwargs):
+        limit = settings.RATE_LIMITS.get('login_failures')
+        account = login_account(request) if request.method == 'POST' else None
+        if limit is not None and account is not None:
+            count, period = limit
+            now = time.time()
+            failures = caches['ratelimit'].get(
+                _cache_key('login_failures', account, period, now), 0
+            )
+            if failures >= count:
+                logger.warning(
+                    'Too many failed logins for %s (%s in %s s).', account, failures, period
+                )
+                return too_many_requests(request, _retry_after(period, now))
+        return view(request, *args, **kwargs)
+
+    return wrapper
+
+
 def rate_limit(name, key, methods=None):
     """A view decorator. key(request) names the client (None: not counted); methods limits
     which methods are counted.
@@ -101,8 +167,7 @@ def rate_limit(name, key, methods=None):
                 return view(request, *args, **kwargs)
             count, period = limit
             now = time.time()
-            window = int(now // period)
-            cache_key = f'ratelimit:{name}:{identity}:{window}'
+            cache_key = _cache_key(name, identity, period, now)
             cache = caches['ratelimit']
             # add() only sets the key if it isn't there yet, so the first request of a
             # window starts the counter, and incr() adds one in a single cache operation.
@@ -114,7 +179,7 @@ def rate_limit(name, key, methods=None):
                 used = 1
 
             if used > count:
-                retry_after = max(1, int((window + 1) * period - now))
+                retry_after = _retry_after(period, now)
                 logger.warning(
                     'Rate limit "%s" reached by %s (%s requests in %s s).',
                     name,

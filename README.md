@@ -36,6 +36,10 @@ source .venv/bin/activate     # macOS / Linux
 # Install the packages
 pip install -r requirements-dev.txt
 
+# Local settings: turns on DEBUG for development (see "Settings" below)
+copy .env.example .env        # Windows
+cp .env.example .env          # macOS / Linux
+
 # Create the database tables
 python manage.py migrate
 
@@ -57,12 +61,12 @@ Projects and runs belong to the user they were trained for, and you only see you
 
 ### Settings
 
-The defaults work for local development with no extra setup. To override them, copy `.env.example` to `.env` and edit the values. The `.env` file is ignored by git.
+The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is off, so a server started without its settings shows no debug pages and refuses to start without a real secret key. For local development, copy `.env.example` to `.env` (one of the steps above), which turns `DEBUG` on. The `.env` file is ignored by git.
 
 | Variable | What it does | Default |
 |---|---|---|
 | `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Required when `DJANGO_DEBUG` is false: the site refuses to start without it | A development-only key, only when `DJANGO_DEBUG` is true |
-| `DJANGO_DEBUG` | `true` shows detailed error pages. Must be `false` in production | `true` |
+| `DJANGO_DEBUG` | `true` shows detailed error pages. Only for development | `false` (`.env.example` sets `true`) |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated host names the site can be served from | `localhost,127.0.0.1` |
 
 ### Commands

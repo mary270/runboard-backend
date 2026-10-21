@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 import os
 from pathlib import Path
 
+from celery.schedules import crontab
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
@@ -182,5 +183,45 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 MAILERS = {
     'default': {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+    },
+}
+
+
+# Celery
+# https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html
+#
+# The broker holds the queue of tasks between the web process and the worker. Redis is the
+# default. RabbitMQ works too: amqp://guest:guest@localhost:5672//
+# The task outcome is stored on TrainingJob, so no result backend is needed.
+
+DEFAULT_CELERY_BROKER_URL = 'redis://localhost:6379/0'
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', DEFAULT_CELERY_BROKER_URL)
+
+# A broker that is just two folders, for trying the worker without installing Redis:
+# set CELERY_BROKER_URL=filesystem:// in .env.
+CELERY_BROKER_TRANSPORT_OPTIONS = {}
+if CELERY_BROKER_URL.startswith('filesystem://'):
+    _broker_folder = BASE_DIR / '.celery-broker'
+    _broker_folder.mkdir(exist_ok=True)
+    CELERY_BROKER_TRANSPORT_OPTIONS = {
+        'data_folder_in': str(_broker_folder),
+        'data_folder_out': str(_broker_folder),
+        'control_folder': str(_broker_folder / 'control'),
+    }
+
+# "true" runs each task straight away inside the web request, with no broker or worker.
+# Handy when Redis isn't running, but the page waits for the training to finish.
+CELERY_TASK_ALWAYS_EAGER = os.environ.get('CELERY_TASK_ALWAYS_EAGER', 'false').lower() == 'true'
+
+# Messages are JSON, so only simple values (ids, numbers, text) can be sent to a task.
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TIMEZONE = TIME_ZONE
+
+# Celery beat sends tasks on a schedule. Run it with: celery -A config beat
+CELERY_BEAT_SCHEDULE = {
+    'refresh-project-summaries-every-night': {
+        'task': 'tracker.tasks.refresh_all_summaries',
+        'schedule': crontab(hour=3, minute=0),
     },
 }

@@ -1,2 +1,4 @@
 -r requirements.txt
 ruff==0.16.9
+# Celery's filesystem broker (CELERY_BROKER_URL=filesystem://) needs it on Windows.
+pywin32==312; sys_platform == "win32"

@@ -54,6 +54,14 @@ class RunQuerySet(models.QuerySet):
         return self.select_related('project__dataset', 'ml_model').prefetch_related('tags')
 
 
+class TrainingJobQuerySet(models.QuerySet):
+    def for_user(self, user):
+        """Jobs in the user's own projects. A visitor who is not logged in has none."""
+        if not user.is_authenticated:
+            return self.none()
+        return self.filter(project__owner=user)
+
+
 class RunManager(models.Manager.from_queryset(RunQuerySet)):
     """The manager for Run.objects.
 

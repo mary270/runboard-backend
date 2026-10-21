@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun
+from .models import Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun, TrainingJob
 
 
 @admin.register(Dataset)
@@ -67,4 +67,31 @@ class TopRunAdmin(RunAdmin):
 
     def has_add_permission(self, request):
         # A proxy is another view of existing runs. New runs are added as ordinary runs.
+        return False
+
+
+@admin.register(TrainingJob)
+class TrainingJobAdmin(admin.ModelAdmin):
+    """Jobs can be looked at here, but not added.
+
+    A job only starts when its task is sent, which the project's "Train a network" page
+    does (with transaction.on_commit). A job added here would wait in Queued for ever,
+    with a read-only status that couldn't even be fixed by hand.
+    """
+
+    list_display = ['pk', 'project', 'ml_model', 'optimizer', 'learning_rate', 'status', 'run']
+    list_filter = ['status']
+    list_select_related = ['project', 'ml_model', 'run']
+    readonly_fields = [
+        'status',
+        'task_id',
+        'run',
+        'error',
+        'started_at',
+        'finished_at',
+        'created_at',
+        'updated_at',
+    ]
+
+    def has_add_permission(self, request):
         return False

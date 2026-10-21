@@ -79,6 +79,8 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 | `python manage.py createsuperuser` | Creates an admin account |
 | `python manage.py train_runs --username <name>` | Trains real networks and saves each result as a run. Add `--quick` for a fast try-out |
 | `python manage.py refresh_summaries` | Recalculates every project's run count and best accuracy, and fixes the wrong ones |
+| `celery -A config worker --pool=solo --loglevel=info` | Starts a Celery worker, which runs the background training jobs (see "Background training with Celery") |
+| `celery -A config beat` | Starts Celery beat, which sends the scheduled tasks |
 | `python manage.py sqlmigrate tracker 0001` | Prints the SQL a migration will run |
 | `python manage.py test` | Runs the tests |
 | `python manage.py check` | Checks the project for configuration problems |
@@ -88,7 +90,8 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 ## Project structure
 
 ```
-config/        The Django project: settings, root URLs, WSGI and ASGI entry points
+config/        The Django project: settings, root URLs, WSGI and ASGI entry points, and the
+               Celery app (config/celery.py)
 accounts/      App for users: the custom user model, the login, logout, and sign-up pages,
                API keys, and the API key middleware (accounts/middleware.py)
 tracker/       App for the tracker itself: models, pages, and the training command
@@ -99,6 +102,8 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   decorators.py        View decorators (server_timing, redirect_on)
   comparison.py        Comparing two runs side by side
   api.py               The JSON API for scripts (/api/runs/)
+  training.py          Training a network on a real dataset (used by train_runs and the task)
+  tasks.py             Celery tasks: background training, and the nightly summary repair
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
 templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
@@ -203,6 +208,12 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `aggregate()`: two numbers in one query | `Project.refresh_summary()` in `tracker/models.py` |
 | `select_related()` and `prefetch_related()` against the N+1 problem | `RunQuerySet.with_related()` in `tracker/managers.py`, and the views |
 | Testing the number of queries (`assertNumQueries`, `CaptureQueriesContext`) | `WithRelatedTests`, `PageQueryCountTests` in `tracker/tests.py` |
+| A Celery app configured from Django settings (`CELERY_` namespace), and `autodiscover_tasks()` | `config/celery.py`, `config/__init__.py`, `config/settings.py` |
+| Celery tasks: `@shared_task`, `bind=True`, `.delay()`, and passing ids instead of objects | `tracker/tasks.py` |
+| Sending a task after the commit with `transaction.on_commit()` | `TrainingJobCreateView` in `tracker/views.py` |
+| A status model for a background job, and a page that refreshes itself until it is done | `TrainingJob` in `tracker/models.py`, `trainingjob_detail.html` |
+| Celery beat: a task on a schedule (`crontab`) | `CELERY_BEAT_SCHEDULE` in `config/settings.py` |
+| Testing Celery: `apply()`, eager mode, `captureOnCommitCallbacks()`, and a real worker in a thread | `TrainRunTaskTests`, `EagerTrainingTests`, `CeleryWorkerTests` in `tracker/tests.py` |
 
 ### Pages so far
 
@@ -231,6 +242,8 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/accounts/api-keys/new/` | `ApiKeyCreateView` (`FormView`) | Create an API key and see it once. Needs login |
 | `/accounts/api-keys/<id>/revoke/` | `ApiKeyRevokeView` (`View`) | Revoke one of your keys (POST only). Needs login |
 | `/api/runs/` | `runs_api` (function view) | GET your runs as JSON, POST a new run. Needs an API key, not a login |
+| `/projects/<id>/train/` | `TrainingJobCreateView` (`CreateView`) | Choose a network and start training it in the background. Needs login |
+| `/jobs/<id>/` | `TrainingJobDetailView` (`DetailView`) | A training job's progress and result. Refreshes itself until it is done. Needs login |
 | `/admin/` | Django admin | Admin site |
 
 ### Why the custom user model is in the first PR
@@ -521,6 +534,46 @@ The pages also show each run's tags now, which would have added another query pe
 | `update_or_create(lookup, defaults=...)` | Writes `defaults` to it | Creates it with the lookup and `defaults` |
 
 `train_runs` uses `update_or_create()` for the datasets: their facts (number of samples, the task) come from the code and the real data, so running the command puts them back if they were changed. It uses `get_or_create()` for projects, models, and tags, which belong to the user or are shared, so it never changes an existing one. Before this PR, the command had its own `find_or_create()` written with `filter().first()`. Both built-in methods also return `created`, `True` or `False`.
+
+### Background training with Celery
+
+Training a network takes from a second to minutes. If the web request did the training, the page would hang until it finished, and a slow job could hit the server's time limit. So the request only **asks** for the training, and a separate process does it:
+
+```
+browser --POST--> Django view: save a TrainingJob, train_run.delay(job.id) --> Redis (the queue)
+                       |                                                          |
+                       +--redirect--> job page (refreshes every 2 s)              v
+                                            ^                       Celery worker: train_run(job.id)
+                                            +---- reads the job ----  trains, saves the Run, marks
+                                                                      the job succeeded or failed
+```
+
+- **Celery** is the task queue: `@shared_task` functions in `tracker/tasks.py` run in a **worker** process. `train_run.delay(job_id)` puts a message on the queue and returns at once.
+- **Redis** is the **broker**, the place the messages wait. RabbitMQ is the other common broker; it only needs a different `CELERY_BROKER_URL` (`amqp://...`). The outcome of a job is saved on the `TrainingJob` row, so no Celery result backend is needed.
+- A task gets **the job's id**, not the job: the message is JSON, and the worker loads fresh data from the database.
+- The view sends the task with **`transaction.on_commit()`**, so it is only sent once the job is really saved. Otherwise a fast worker could look for a job that isn't committed yet.
+- The task is **safe to run twice**: it only starts a job that is still queued. Any error is caught, written to the job, and logged, so the page shows "Failed" with the reason instead of waiting for ever. If the queue itself can't be reached, the job fails straight away with a message saying so.
+- **Celery beat** sends tasks on a schedule. `CELERY_BEAT_SCHEDULE` runs `refresh_all_summaries` (the `refresh_summaries` command from the advanced queries section) every night at 03:00.
+- The training code lives in `tracker/training.py`, shared by `train_runs` and the task, so both measure results the same way.
+
+**Running it.** Three terminals, all in the project folder with the virtual environment active:
+
+1. Redis on port 6379, for example in a container: `docker run -d --name redis -p 6379:6379 redis:7` (or the same command with `podman`). On Windows, Memurai is a Redis-compatible alternative that installs as a service. Without Redis, see below.
+2. `python manage.py runserver`
+3. `celery -A config worker --pool=solo --loglevel=info` (`--pool=solo` because Celery's default pool doesn't work on Windows)
+
+Then open a project and click **Train a network**.
+
+**Without Redis.** Two settings in `.env` (see `.env.example`) make it work with nothing else installed:
+
+| Setting | What happens |
+|---|---|
+| `CELERY_BROKER_URL=filesystem://` | The queue is a folder (`.celery-broker/`, ignored by Git). You still start a worker, so it really runs in the background. On Windows it needs `pywin32`, which `requirements-dev.txt` installs |
+| `CELERY_TASK_ALWAYS_EAGER=true` | No queue and no worker: `.delay()` runs the task inside the request. The page waits for the training, but everything else works |
+
+I checked the filesystem broker with a real worker. The request answered at once with the job queued, the worker trained `MLP 64` on the digits in under a second, and the job page showed the run.
+
+**Tests.** The tests don't need Redis. `apply()` runs a task in the test process. Eager mode tests the whole page. `captureOnCommitCallbacks()` checks that nothing is sent before the commit. One test starts a real Celery worker in a thread with the in-memory broker (`memory://`) and waits for it to finish a job.
 
 ## The database
 

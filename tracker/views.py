@@ -16,6 +16,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.messages.views import SuccessMessageMixin
+from django.db import transaction
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse_lazy
@@ -35,8 +36,9 @@ from django.views.generic import (
 from .comparison import compare_runs
 from .decorators import redirect_on, server_timing
 from .exceptions import IncompatibleRunsError, InvalidComparisonRequest
-from .forms import ProjectForm, RunFilterForm, RunForm
-from .models import TOP_ACCURACY, Dataset, Optimizer, Project, Run
+from .forms import ProjectForm, RunFilterForm, RunForm, TrainingJobForm
+from .models import TOP_ACCURACY, Dataset, Optimizer, Project, Run, TrainingJob
+from .tasks import start_training
 
 
 class ReadOnlyMixin:
@@ -178,6 +180,7 @@ class ProjectDetailView(
         # runs is the related_name on Run.project, so this is the project's own runs. A
         # related manager is a RunManager too, so with_related() works on it.
         context['runs'] = self.object.runs.with_related()
+        context['training_jobs'] = self.object.training_jobs.select_related('ml_model', 'run')[:5]
         return context
 
 
@@ -376,3 +379,49 @@ class RunDeleteView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DeleteVie
     def form_valid(self, form):
         messages.success(self.request, f'Run "{self.object.name}" deleted.')
         return super().form_valid(form)
+
+
+class TrainingJobCreateView(LoginRequiredMixin, NavSectionMixin, CreateView):
+    """Ask for a network to be trained in the background, on one of the user's projects."""
+
+    model = TrainingJob
+    form_class = TrainingJobForm
+    nav_section = 'projects'
+    initial = {'optimizer': Optimizer.ADAM, 'learning_rate': 0.001, 'max_epochs': 100}
+
+    def dispatch(self, request, *args, **kwargs):
+        # Someone else's project is a 404, like everywhere else. A visitor who is not logged
+        # in skips this, and LoginRequiredMixin's dispatch() sends them to log in.
+        if request.user.is_authenticated:
+            projects = Project.objects.for_user(request.user)
+            self.project = get_object_or_404(projects, pk=kwargs['pk'])
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['project'] = self.project
+        return context
+
+    def form_valid(self, form):
+        form.instance.project = self.project
+        response = super().form_valid(form)  # saves the job, then redirects to its page
+        job_id = self.object.pk
+        # Send the task only once the job is really saved. Inside a transaction, a fast
+        # worker could otherwise look for the job before it exists. Outside one, on_commit()
+        # runs the function straight away.
+        transaction.on_commit(lambda: start_training(job_id))
+        messages.success(self.request, 'Training started in the background.')
+        return response
+
+
+class TrainingJobDetailView(LoginRequiredMixin, NavSectionMixin, DetailView):
+    """A job's progress. The page reloads itself every few seconds until the job is done."""
+
+    model = TrainingJob
+    context_object_name = 'job'
+    nav_section = 'projects'
+
+    def get_queryset(self):
+        return TrainingJob.objects.for_user(self.request.user).select_related(
+            'project__dataset', 'ml_model', 'run'
+        )

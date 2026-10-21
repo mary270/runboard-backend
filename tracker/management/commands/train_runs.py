@@ -8,24 +8,15 @@ training. The random seed is fixed, so running the command again gives the same 
 """
 
 import itertools
-import warnings
 
 import numpy as np
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils.text import slugify
-from sklearn.datasets import load_breast_cancer, load_digits
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.model_selection import train_test_split
-from sklearn.neural_network import MLPClassifier
-from sklearn.preprocessing import StandardScaler
 
+from tracker import training
 from tracker.models import Dataset, ImageDataset, MLModel, Optimizer, Project, Run, Tag
-
-RANDOM_STATE = 42
-TEST_SIZE = 0.25
-BATCH_SIZE = 32
 
 DATASET_SPECS = [
     {
@@ -34,7 +25,6 @@ DATASET_SPECS = [
         'source': 'Breast Cancer Wisconsin (Diagnostic) dataset',
         'task': 'Classify a tumour as malignant or benign from 30 cell measurements.',
         'project_name': 'Breast cancer baseline',
-        'loader': load_breast_cancer,
     },
     {
         'slug': 'digits',
@@ -42,7 +32,6 @@ DATASET_SPECS = [
         'source': 'Optical Recognition of Handwritten Digits dataset',
         'task': 'Recognise which digit (0 to 9) is written in an 8x8 pixel image.',
         'project_name': 'Digits baseline',
-        'loader': load_digits,
         # Images get their own kind of dataset, with a width and a height.
         'image_size': (8, 8),
     },
@@ -106,7 +95,7 @@ class Command(BaseCommand):
         return list(itertools.product(networks, OPTIMIZERS, learning_rates))
 
     def train_dataset(self, spec, owner, configurations, max_epochs, quick):
-        data = spec['loader']()
+        data = training.load(spec['slug'])
         features, labels = data.data, data.target
 
         defaults = {
@@ -132,16 +121,11 @@ class Command(BaseCommand):
             owner=owner, name=spec['project_name'], defaults={'dataset': dataset}
         )
 
-        # Split once, so every run on this dataset is judged on the same test data.
-        # The scaler learns its statistics from the training data only.
-        x_train, x_test, y_train, y_test = train_test_split(
-            features, labels, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=labels
-        )
-        scaler = StandardScaler().fit(x_train)
-        x_train, x_test = scaler.transform(x_train), scaler.transform(x_test)
-
+        data_split = training.split(data)
         self.stdout.write(
-            self.style.MIGRATE_HEADING(f'{dataset.name} ({len(y_train)} train, {len(y_test)} test)')
+            self.style.MIGRATE_HEADING(
+                f'{dataset.name} ({len(data_split.y_train)} train, {len(data_split.y_test)} test)'
+            )
         )
 
         # One query for every existing name, instead of one exists() query per run.
@@ -161,18 +145,9 @@ class Command(BaseCommand):
             network, _ = MLModel.objects.get_or_create(
                 name=network_name, defaults={'hidden_layers': layers}
             )
-            classifier = MLPClassifier(
-                hidden_layer_sizes=network.layer_sizes,
-                solver=optimizer,
-                learning_rate_init=learning_rate,
-                batch_size=BATCH_SIZE,
-                max_iter=max_epochs,
-                random_state=RANDOM_STATE,
+            result = training.fit(
+                data_split, network.layer_sizes, optimizer, learning_rate, max_epochs
             )
-            with warnings.catch_warnings():
-                # Stopping at the epoch limit is a normal result for a slow learning rate.
-                warnings.simplefilter('ignore', ConvergenceWarning)
-                classifier.fit(x_train, y_train)
 
             # Run(...) builds the object in Python only. Nothing is saved yet.
             run = Run(
@@ -181,14 +156,11 @@ class Command(BaseCommand):
                 name=run_name,
                 optimizer=optimizer,
                 learning_rate=learning_rate,
-                batch_size=BATCH_SIZE,
-                # scikit-learn and numpy return numpy numbers. They are converted to plain
-                # Python numbers, because Run.save() validates, and the model's checks expect
-                # ordinary values.
-                epochs=int(classifier.n_iter_),
-                accuracy=float(round(classifier.score(x_test, y_test) * 100, 2)),
-                loss=float(round(classifier.loss_, 4)),
-                notes=f'Trained with scikit-learn MLPClassifier, seed {RANDOM_STATE}.',
+                batch_size=training.BATCH_SIZE,
+                epochs=result.epochs,
+                accuracy=result.accuracy,
+                loss=result.loss,
+                notes=f'Trained with scikit-learn MLPClassifier, seed {training.RANDOM_STATE}.',
             )
             # bulk_create() below skips save(), so the checks that save() runs are run here.
             run.full_clean()

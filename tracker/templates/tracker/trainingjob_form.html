@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+
+{% block title %}Train a network | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <a href="{{ project.get_absolute_url }}" class="text-sm text-indigo-600 hover:underline dark:text-indigo-400">← {{ project.name }}</a>
+
+  <h1 class="mt-3 text-xl font-semibold sm:text-2xl">Train a network</h1>
+  <p class="mt-2 max-w-prose text-slate-600 dark:text-slate-400">
+    A real network is trained on {{ project.dataset.name }} in the background, by a Celery
+    worker. You can leave the page while it trains. The result is saved as a new run.
+  </p>
+
+  <form method="post" class="mt-6 max-w-md space-y-4">
+    {% csrf_token %}
+    {% for field in form %}
+      {% include '_form_field.html' with field=field %}
+    {% endfor %}
+    <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Start training</button>
+  </form>
+{% endblock %}

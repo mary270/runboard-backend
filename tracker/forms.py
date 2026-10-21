@@ -10,7 +10,7 @@ from django.core.exceptions import ValidationError
 
 from config.forms import TailwindFormMixin
 
-from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
+from .models import Dataset, MLModel, Optimizer, Project, Run, Tag, TrainingJob
 
 
 class RunFilterForm(TailwindFormMixin, forms.Form):
@@ -103,3 +103,13 @@ class RunApiForm(RunForm):
     tags = forms.ModelMultipleChoiceField(
         queryset=Tag.objects.all(), to_field_name='name', required=False
     )
+
+
+class TrainingJobForm(TailwindFormMixin, forms.ModelForm):
+    """The settings for a network to train in the background."""
+
+    class Meta:
+        model = TrainingJob
+        fields = ['ml_model', 'optimizer', 'learning_rate', 'max_epochs']
+        widgets = {'learning_rate': forms.NumberInput(attrs={'step': 'any', 'min': 0})}
+        labels = {'ml_model': 'Model', 'max_epochs': 'Most epochs'}

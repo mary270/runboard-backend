@@ -18,6 +18,12 @@ urlpatterns = [
     path('projects/new/', views.ProjectCreateView.as_view(), name='project_create'),
     # <int:pk> is the primary key. DetailView looks for a `pk` argument.
     path('projects/<int:pk>/', views.ProjectDetailView.as_view(), name='project_detail'),
+    path(
+        'projects/<int:pk>/train/',
+        views.TrainingJobCreateView.as_view(),
+        name='training_job_create',
+    ),
+    path('jobs/<int:pk>/', views.TrainingJobDetailView.as_view(), name='training_job_detail'),
     path('runs/', views.RunListView.as_view(), name='run_list'),
     path('runs/new/', views.RunCreateView.as_view(), name='run_create'),
     path('runs/compare/', views.run_compare, name='run_compare'),

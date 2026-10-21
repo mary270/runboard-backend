@@ -1,0 +1,49 @@
+{% extends 'base.html' %}
+{% load runboard %}
+
+{% block title %}Job {{ job.pk }} | {{ block.super }}{% endblock %}
+
+{% block content %}
+  {% if not job.is_finished %}
+    {# Reload every 2 seconds until the worker has finished. No JavaScript needed. #}
+    <meta http-equiv="refresh" content="2">
+  {% endif %}
+
+  <a href="{{ job.project.get_absolute_url }}" class="text-sm text-indigo-600 hover:underline dark:text-indigo-400">← {{ job.project.name }}</a>
+
+  <div class="mt-3 flex flex-wrap items-center gap-3">
+    <h1 class="text-xl font-semibold sm:text-2xl">Training job {{ job.pk }}</h1>
+    {% include 'tracker/_job_status.html' %}
+  </div>
+
+  {% if job.status == 'queued' %}
+    <p class="mt-2 text-slate-600 dark:text-slate-400">Waiting for a Celery worker to pick it up. This page refreshes itself.</p>
+  {% elif job.status == 'running' %}
+    <p class="mt-2 text-slate-600 dark:text-slate-400">A worker is training the network. This page refreshes itself.</p>
+  {% elif job.status == 'succeeded' %}
+    <p class="mt-2 text-slate-600 dark:text-slate-400">
+      {% if job.run %}
+        Saved as <a href="{{ job.run.get_absolute_url }}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">{{ job.run.name }}</a>:
+        {{ job.run.accuracy|percent }} accuracy after {{ job.run.epochs }} epochs.
+      {% else %}
+        The run it created has since been deleted.
+      {% endif %}
+    </p>
+  {% else %}
+    <p class="mt-2 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300" role="alert">{{ job.error }}</p>
+  {% endif %}
+
+  <dl class="mt-6 max-w-md divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white text-sm dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Dataset</dt><dd>{{ job.project.dataset.name }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Model</dt><dd>{{ job.ml_model.name }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Optimizer</dt><dd>{{ job.get_optimizer_display }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Learning rate</dt><dd>{{ job.learning_rate }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Most epochs</dt><dd>{{ job.max_epochs }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Asked for</dt><dd>{{ job.created_at|date:"j M Y, H:i:s" }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Started</dt><dd>{{ job.started_at|date:"H:i:s"|default:"—" }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Finished</dt><dd>{{ job.finished_at|date:"H:i:s"|default:"—" }}</dd></div>
+    {% if job.task_id %}
+      <div class="flex justify-between gap-4 px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Celery task</dt><dd class="truncate"><code class="text-xs">{{ job.task_id }}</code></dd></div>
+    {% endif %}
+  </dl>
+{% endblock %}

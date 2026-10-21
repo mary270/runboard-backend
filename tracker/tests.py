@@ -3,14 +3,17 @@ import importlib
 import importlib.util
 import io
 import json
+import os
 import re
 import tempfile
+import time
 import urllib.error
 from datetime import timedelta
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from celery.contrib.testing.worker import start_worker
 from django import forms
 from django.apps import apps
 from django.conf import settings
@@ -43,10 +46,12 @@ from django.test import (
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
 from django.utils import timezone
+from kombu import pools as kombu_pools
 
 from accounts.models import ApiKey
+from config.celery import app as celery_app
 
-from . import api, decorators, signals, views
+from . import api, decorators, signals, tasks, training, views
 from .comparison import compare_runs
 from .decorators import redirect_on, server_timing
 from .exceptions import IncompatibleRunsError, InvalidComparisonRequest, RunBoardError
@@ -63,6 +68,7 @@ from .models import (
     Tag,
     TimeStampedModel,
     TopRun,
+    TrainingJob,
 )
 from .templatetags.runboard import GOOD_ACCURACY, NAV_LINK_CLASSES, percent
 
@@ -603,6 +609,15 @@ class AdminTests(TestCase):
                 response = self.client.get(reverse(f'admin:tracker_{name}_changelist'))
 
                 self.assertEqual(response.status_code, 200)
+
+    def test_training_jobs_are_listed_but_cannot_be_added_in_the_admin(self):
+        # A job added here would never start: only the training page sends its task.
+        changelist = self.client.get(reverse('admin:tracker_trainingjob_changelist'))
+        add_page = self.client.get(reverse('admin:tracker_trainingjob_add'))
+
+        self.assertEqual(changelist.status_code, 200)
+        self.assertNotContains(changelist, reverse('admin:tracker_trainingjob_add'))
+        self.assertEqual(add_page.status_code, 403)
 
     def test_run_admin_search_and_filter(self):
         url = reverse('admin:tracker_run_changelist')
@@ -3646,3 +3661,431 @@ class TrainRunsBulkTests(TestCase):
         self.assertEqual(digits.samples, 1797)
         self.assertIn('Recognise which digit', digits.task)
         self.assertEqual(Dataset.objects.count(), 2)
+
+
+def change_celery_settings(**values):
+    """Change Celery settings, and return a function that puts the old values back.
+
+    The Celery app read its settings from Django with the CELERY_ namespace, so it keeps
+    them under their Django names (CELERY_TASK_ALWAYS_EAGER). Once a setting has been read,
+    Celery may also hold it under its own name (task_always_eager), so both are changed.
+    Otherwise a broker set in .env would win over the one a test asks for.
+    """
+    both = {}
+    for name, value in values.items():
+        both[name] = value
+        both[name.removeprefix('CELERY_').lower()] = value
+    previous = {name: celery_app.conf.get(name) for name in both}
+    celery_app.conf.update(both)
+    # Celery reads the CELERY_BROKER_URL environment variable before its own settings.
+    env_patch = patch.dict(os.environ)
+    env_patch.start()
+    if 'CELERY_BROKER_URL' in values:
+        os.environ['CELERY_BROKER_URL'] = values['CELERY_BROKER_URL']
+    drop_celery_connections()
+
+    def restore():
+        celery_app.conf.update(previous)
+        env_patch.stop()
+        drop_celery_connections()
+
+    return restore
+
+
+def drop_celery_connections():
+    """Close the pooled broker connections, so the next one uses the current broker setting.
+
+    kombu keeps the pools in a registry shared by the whole process, so closing one pool
+    alone leaves a closed pool for the next caller. pools.reset() closes and forgets them
+    all. The app's own references are private attributes; Celery makes new ones when needed.
+    """
+    kombu_pools.reset()
+    celery_app._pool = None
+    celery_app.amqp._producer_pool = None
+
+
+def make_job(project, **overrides):
+    values = {
+        'project': project,
+        'ml_model': MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')[0],
+        'optimizer': Optimizer.ADAM,
+        'learning_rate': 0.01,
+        'max_epochs': 5,
+    }
+    values.update(overrides)
+    return TrainingJob.objects.create(**values)
+
+
+class TrainingModuleTests(SimpleTestCase):
+    def test_an_unknown_dataset_has_no_training_data(self):
+        with self.assertRaisesMessage(training.NoTrainingDataError, '"imagenet"'):
+            training.load('imagenet')
+
+    def test_the_split_keeps_a_quarter_for_testing_and_scales_with_the_training_data(self):
+        data_split = training.split(training.load('breast-cancer'))
+
+        self.assertEqual((len(data_split.y_train), len(data_split.y_test)), (426, 143))
+        # Scaled with the training data's statistics: mean 0 there, not on the test data.
+        self.assertAlmostEqual(abs(data_split.x_train.mean()), 0, places=6)
+
+    def test_fit_returns_plain_numbers(self):
+        data_split = training.split(training.load('digits'))
+
+        result = training.fit(data_split, (32,), 'adam', 0.01, max_epochs=3)
+
+        self.assertEqual(result.epochs, 3)
+        self.assertIs(type(result.accuracy), float)
+        self.assertIs(type(result.loss), float)
+
+
+class TrainingJobModelTests(TestCase):
+    def setUp(self):
+        self.project = make_project()
+
+    def test_a_new_job_is_queued(self):
+        job = make_job(self.project)
+
+        self.assertEqual(job.status, TrainingJob.Status.QUEUED)
+        self.assertFalse(job.is_finished)
+        self.assertIsNone(job.run)
+
+    def test_the_run_name_includes_the_job_id(self):
+        job = make_job(self.project)
+
+        self.assertEqual(job.run_name, f'mlp-32-adam-lr0.01-job{job.pk}')
+
+    def test_for_user_only_returns_jobs_in_the_users_projects(self):
+        job = make_job(self.project)
+        stranger = User.objects.create_user(username='stranger')
+
+        self.assertEqual(list(TrainingJob.objects.for_user(self.project.owner)), [job])
+        self.assertEqual(list(TrainingJob.objects.for_user(stranger)), [])
+        self.assertEqual(list(TrainingJob.objects.for_user(AnonymousUser())), [])
+
+    def test_the_settings_are_validated(self):
+        job = TrainingJob(
+            project=self.project,
+            ml_model=make_job(self.project).ml_model,
+            optimizer='adam',
+            learning_rate=5,
+            max_epochs=0,
+        )
+
+        with self.assertRaises(ValidationError) as caught:
+            job.full_clean()
+
+        self.assertEqual(set(caught.exception.message_dict), {'learning_rate', 'max_epochs'})
+
+
+class TrainRunTaskTests(TestCase):
+    """The task, run in this process with apply(), as a worker would run it."""
+
+    def setUp(self):
+        self.project = make_project()
+
+    def test_it_trains_saves_a_run_and_records_the_outcome(self):
+        job = make_job(self.project)
+
+        outcome = tasks.train_run.apply(args=[job.pk])
+
+        self.assertEqual(outcome.result, TrainingJob.Status.SUCCEEDED)
+        job.refresh_from_db()
+        self.assertEqual(job.status, TrainingJob.Status.SUCCEEDED)
+        self.assertEqual(job.run.name, job.run_name)
+        self.assertEqual(job.run.epochs, 5)
+        self.assertGreater(job.run.accuracy, 50)
+        self.assertEqual(job.task_id, outcome.id)
+        self.assertLessEqual(job.started_at, job.finished_at)
+
+    def test_the_new_run_updates_the_project_through_the_signals(self):
+        tasks.train_run.apply(args=[make_job(self.project).pk])
+
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.run_count, 1)
+
+    def test_a_job_that_is_not_queued_is_not_run_twice(self):
+        job = make_job(self.project, status=TrainingJob.Status.SUCCEEDED)
+
+        outcome = tasks.train_run.apply(args=[job.pk])
+
+        self.assertEqual(outcome.result, TrainingJob.Status.SUCCEEDED)
+        self.assertFalse(Run.objects.exists())
+
+    def test_two_workers_with_the_same_message_train_the_job_once(self):
+        job = make_job(self.project)
+        other_worker = {'claimed': None}
+
+        def second_worker_claims_after_the_first_query(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            # Right after this worker's first query on the job, the other worker claims it,
+            # the way the task should: one conditional UPDATE.
+            if other_worker['claimed'] is None and 'tracker_trainingjob' in sql:
+                other_worker['claimed'] = 0  # stops this hook running for its own query
+                other_worker['claimed'] = TrainingJob.objects.filter(
+                    pk=job.pk, status=TrainingJob.Status.QUEUED
+                ).update(status=TrainingJob.Status.RUNNING)
+            return result
+
+        with connection.execute_wrapper(second_worker_claims_after_the_first_query):
+            tasks.train_run.apply(args=[job.pk])
+
+        trained_here = Run.objects.filter(name=job.run_name).exists()
+        # Exactly one of the two may own the job.
+        self.assertNotEqual(bool(other_worker['claimed']), trained_here)
+
+    def test_a_job_deleted_before_the_worker_got_it_is_skipped(self):
+        job_id = make_job(self.project).pk
+        TrainingJob.objects.filter(pk=job_id).delete()
+
+        with self.assertLogs('tracker.tasks', level='WARNING'):
+            outcome = tasks.train_run.apply(args=[job_id])
+
+        self.assertEqual(outcome.result, 'missing')
+
+    def test_a_failure_is_recorded_on_the_job(self):
+        unknown = make_dataset(slug='imagenet', name='ImageNet')
+        job = make_job(make_project(owner=self.project.owner, dataset=unknown, name='Other'))
+
+        with self.assertLogs('tracker.tasks', level='ERROR'):
+            outcome = tasks.train_run.apply(args=[job.pk])
+
+        self.assertEqual(outcome.result, TrainingJob.Status.FAILED)
+        job.refresh_from_db()
+        self.assertIn('no training data', job.error)
+        self.assertIsNotNone(job.finished_at)
+        self.assertFalse(Run.objects.exists())
+
+
+class StartTrainingTests(TestCase):
+    def setUp(self):
+        self.job = make_job(make_project())
+
+    def test_it_puts_the_job_id_on_the_queue(self):
+        with patch.object(tasks.train_run, 'delay') as delay:
+            tasks.start_training(self.job.pk)
+
+        delay.assert_called_once_with(self.job.pk)
+
+    def test_an_unreachable_broker_fails_the_job_with_a_reason(self):
+        from kombu.exceptions import OperationalError
+
+        with (
+            patch.object(tasks.train_run, 'delay', side_effect=OperationalError('refused')),
+            self.assertLogs('tracker.tasks', level='ERROR'),
+        ):
+            tasks.start_training(self.job.pk)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, TrainingJob.Status.FAILED)
+        self.assertIn('(OperationalError). Start Redis', self.job.error)
+
+    def test_any_other_broker_problem_fails_the_job_too(self):
+        # For example, the filesystem broker needs pywin32 on Windows.
+        with (
+            patch.object(tasks.train_run, 'delay', side_effect=ModuleNotFoundError('pywintypes')),
+            self.assertLogs('tracker.tasks', level='ERROR'),
+        ):
+            tasks.start_training(self.job.pk)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, TrainingJob.Status.FAILED)
+        self.assertIn('ModuleNotFoundError', self.job.error)
+
+
+class TrainingJobViewTests(LoggedInTestCase):
+    def setUp(self):
+        super().setUp()
+        self.project = make_project(owner=self.owner)
+        self.model = MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')[0]
+        self.url = reverse('tracker:training_job_create', args=[self.project.pk])
+
+    def post_job(self, **overrides):
+        data = {
+            'ml_model': self.model.pk,
+            'optimizer': 'adam',
+            'learning_rate': 0.01,
+            'max_epochs': 5,
+        }
+        data.update(overrides)
+        return self.client.post(self.url, data)
+
+    def test_the_form_starts_with_sensible_values(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['form']['max_epochs'].value(), 100)
+        self.assertContains(response, self.project.dataset.name)
+
+    def test_posting_saves_a_job_and_sends_it_after_the_commit(self):
+        with (
+            patch('tracker.views.start_training') as start,
+            self.captureOnCommitCallbacks(execute=True) as callbacks,
+        ):
+            response = self.post_job()
+
+        job = TrainingJob.objects.get()
+        self.assertRedirects(response, job.get_absolute_url(), fetch_redirect_response=False)
+        self.assertEqual(job.project, self.project)
+        self.assertEqual(len(callbacks), 1)
+        start.assert_called_once_with(job.pk)
+
+    def test_nothing_is_sent_until_the_transaction_commits(self):
+        # A TestCase never commits, so on_commit() callbacks wait unless they are run.
+        with patch('tracker.views.start_training') as start:
+            self.post_job()
+
+        start.assert_not_called()
+
+    def test_bad_settings_are_shown_on_the_form(self):
+        response = self.post_job(learning_rate=3, max_epochs=0)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.context['form'].errors), {'learning_rate', 'max_epochs'})
+        self.assertFalse(TrainingJob.objects.exists())
+
+    def test_someone_elses_project_is_a_404(self):
+        stranger = User.objects.create_user(username='stranger')
+        theirs = make_project(owner=stranger, dataset=self.project.dataset)
+
+        url = reverse('tracker:training_job_create', args=[theirs.pk])
+
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_a_visitor_is_sent_to_log_in(self):
+        self.client.logout()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('accounts:login'), response.url)
+
+    def test_an_unfinished_job_page_refreshes_itself(self):
+        job = make_job(self.project)
+
+        response = self.client.get(job.get_absolute_url())
+
+        self.assertContains(response, '<meta http-equiv="refresh" content="2">')
+        self.assertContains(response, 'data-status="queued"')
+
+    def test_a_finished_job_shows_its_run_and_stops_refreshing(self):
+        job = make_job(self.project)
+        tasks.train_run.apply(args=[job.pk])
+        job.refresh_from_db()
+
+        response = self.client.get(job.get_absolute_url())
+
+        self.assertNotContains(response, 'http-equiv="refresh"')
+        self.assertContains(response, job.run.get_absolute_url())
+        self.assertContains(response, 'data-status="succeeded"')
+
+    def test_a_failed_job_shows_its_error(self):
+        job = make_job(self.project, status=TrainingJob.Status.FAILED, error='Out of luck.')
+
+        response = self.client.get(job.get_absolute_url())
+
+        self.assertContains(response, 'Out of luck.')
+
+    def test_someone_elses_job_is_a_404(self):
+        stranger = User.objects.create_user(username='stranger')
+        job = make_job(make_project(owner=stranger, dataset=self.project.dataset))
+
+        self.assertEqual(self.client.get(job.get_absolute_url()).status_code, 404)
+
+    def test_the_project_page_links_to_training_and_lists_recent_jobs(self):
+        job = make_job(self.project)
+
+        response = self.client.get(self.project.get_absolute_url())
+
+        self.assertContains(response, self.url)
+        self.assertContains(response, job.get_absolute_url())
+        # The list is in the page body, not in the <title>.
+        title, body = response.content.decode().split('</title>', 1)
+        self.assertNotIn('Recent training jobs', title)
+        self.assertIn('Recent training jobs', body)
+
+
+class EagerTrainingTests(LoggedInTestCase):
+    """With task_always_eager, .delay() runs the task at once, with no broker or worker."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(change_celery_settings(CELERY_TASK_ALWAYS_EAGER=True))
+        self.project = make_project(owner=self.owner)
+        model = MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')[0]
+        self.data = {
+            'ml_model': model.pk,
+            'optimizer': 'adam',
+            'learning_rate': 0.01,
+            'max_epochs': 5,
+        }
+
+    def test_the_job_has_finished_when_the_page_loads(self):
+        url = reverse('tracker:training_job_create', args=[self.project.pk])
+
+        # In a TestCase the on_commit() callback runs when this block ends. On the real
+        # site there is no open transaction, so it runs before the redirect.
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(url, self.data)
+
+        job = TrainingJob.objects.get()
+        self.assertEqual(job.status, TrainingJob.Status.SUCCEEDED)
+        self.assertContains(self.client.get(job.get_absolute_url()), job.run.name)
+
+
+class CeleryWorkerTests(TransactionTestCase):
+    """A real Celery worker, in a thread, taking the task from a queue.
+
+    The broker is memory://, so no Redis is needed. Everything else is what happens in
+    production: .delay() puts a message on the queue, and the worker runs the task.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.restore_settings = change_celery_settings(CELERY_BROKER_URL='memory://')
+        cls.worker = start_worker(
+            celery_app, pool='solo', perform_ping_check=False, shutdown_timeout=30
+        )
+        cls.worker.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.worker.__exit__(None, None, None)
+        cls.restore_settings()
+        super().tearDownClass()
+
+    def test_a_worker_trains_the_queued_job(self):
+        job = make_job(make_project())
+
+        tasks.start_training(job.pk)
+
+        for _ in range(300):
+            job.refresh_from_db()
+            if job.is_finished:
+                break
+            time.sleep(0.1)
+        self.assertEqual(job.status, TrainingJob.Status.SUCCEEDED, job.error)
+        self.assertTrue(Run.objects.filter(name=job.run_name).exists())
+
+
+class CelerySettingsTests(SimpleTestCase):
+    def test_redis_is_the_default_broker(self):
+        # The test checks the default, not the setting: .env may choose another broker.
+        from config import settings as project_settings
+
+        self.assertEqual(project_settings.DEFAULT_CELERY_BROKER_URL, 'redis://localhost:6379/0')
+        expected = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
+        self.assertEqual(settings.CELERY_BROKER_URL, expected)
+
+    def test_tasks_are_found_and_beat_has_a_nightly_job(self):
+        self.assertIn('tracker.tasks.train_run', celery_app.tasks)
+        schedule = settings.CELERY_BEAT_SCHEDULE['refresh-project-summaries-every-night']
+        self.assertEqual(schedule['task'], 'tracker.tasks.refresh_all_summaries')
+        self.assertIn('tracker.tasks.refresh_all_summaries', celery_app.tasks)
+
+
+class RefreshAllSummariesTaskTests(TestCase):
+    def test_it_runs_the_command_and_returns_its_report(self):
+        make_project()
+
+        self.assertEqual(tasks.refresh_all_summaries.apply().result, 'Checked 1 projects, fixed 0.')

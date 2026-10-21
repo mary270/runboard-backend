@@ -729,7 +729,7 @@ The command uses `update_or_create()` for the datasets, `get_or_create()` for pr
 python manage.py test
 ```
 
-There are 431 tests, in `accounts/tests.py` and `tracker/tests.py`. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
+The tests are in `accounts/tests.py` and `tracker/tests.py`, and `python manage.py test` prints how many ran. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
 
 What they cover, besides each page and form:
 

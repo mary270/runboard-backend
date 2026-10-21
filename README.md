@@ -108,7 +108,7 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
 | Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
 | Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |
-| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS` | `templates/base.html`, `config/settings.py` |
+| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS`, `STATIC_ROOT` and `collectstatic` | `templates/base.html`, `config/settings.py` |
 | Context processors (`request` in every template) | `templates/_nav.html` highlights the current page |
 | Custom 404 page | `templates/404.html` |
 

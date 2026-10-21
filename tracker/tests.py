@@ -578,6 +578,15 @@ class AdminTests(TestCase):
 
                 self.assertEqual(response.status_code, 200)
 
+    def test_training_jobs_are_listed_but_cannot_be_added_in_the_admin(self):
+        # A job added here would never start: only the training page sends its task.
+        changelist = self.client.get(reverse('admin:tracker_trainingjob_changelist'))
+        add_page = self.client.get(reverse('admin:tracker_trainingjob_add'))
+
+        self.assertEqual(changelist.status_code, 200)
+        self.assertNotContains(changelist, reverse('admin:tracker_trainingjob_add'))
+        self.assertEqual(add_page.status_code, 403)
+
     def test_run_admin_search_and_filter(self):
         url = reverse('admin:tracker_run_changelist')
 

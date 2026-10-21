@@ -202,10 +202,6 @@ class RunListView(LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnRunsMix
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['filter_form'] = self.filter_form
-        # The current filters without the page number, so the page links can keep them.
-        params = self.request.GET.copy()
-        params.pop('page', None)
-        context['query_string'] = params.urlencode()
         context['top_accuracy'] = TOP_ACCURACY
         return context
 

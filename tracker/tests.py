@@ -21,7 +21,15 @@ from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models import ProtectedError
 from django.db.models.signals import post_delete, post_save, pre_save
-from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.template import Context, Template, TemplateSyntaxError
+from django.test import (
+    Client,
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
 from django.utils import timezone
@@ -42,6 +50,7 @@ from .models import (
     TimeStampedModel,
     TopRun,
 )
+from .templatetags.runboard import GOOD_ACCURACY, NAV_LINK_CLASSES, percent
 
 User = get_user_model()
 
@@ -947,7 +956,8 @@ class RunListViewTests(LoggedInTestCase):
     def test_page_links_keep_the_filters_but_not_the_old_page_number(self):
         response = self.client.get(reverse('tracker:run_list'), {'optimizer': 'adam', 'page': 1})
 
-        self.assertEqual(response.context['query_string'], 'optimizer=adam')
+        # The url_with tag builds the links from the address, so the view adds nothing.
+        self.assertNotIn('query_string', response.context)
         self.assertContains(response, '?optimizer=adam&amp;page=2')
 
 
@@ -2714,3 +2724,162 @@ class RunListTopFilterTests(LoggedInTestCase):
 
         self.assertEqual(list(response.context['runs']), [])
         self.assertContains(response, 'No runs match these filters.')
+
+
+def render(source, **context):
+    """Render a template string with {% load runboard %} in front of it."""
+    return Template('{% load runboard %}' + source).render(Context(context))
+
+
+class PercentFilterTests(SimpleTestCase):
+    def test_a_number_gets_one_decimal_and_a_percent_sign(self):
+        self.assertEqual(render('{{ value|percent }}', value=98.666), '98.7%')
+
+    def test_the_argument_sets_the_number_of_decimals(self):
+        self.assertEqual(render('{{ value|percent:0 }}', value=98.666), '99%')
+        self.assertEqual(render('{{ value|percent:2 }}', value=98.666), '98.67%')
+
+    def test_a_missing_value_is_a_dash(self):
+        self.assertEqual(render('{{ value|percent }}', value=None), '—')
+        # An unknown variable is an empty string in a template, and gets the dash too.
+        self.assertEqual(render('{{ nothing|percent }}'), '—')
+
+    def test_a_value_that_is_not_a_number_does_not_break_the_page(self):
+        self.assertEqual(percent('abc'), '')
+        self.assertEqual(percent(97, 'x'), '')
+
+    def test_it_is_a_plain_function_too(self):
+        self.assertEqual(percent(97), '97.0%')
+
+
+class NavLinkTagTests(SimpleTestCase):
+    def test_the_current_section_is_marked(self):
+        html = render("{% nav_link 'tracker:run_list' 'Runs' 'runs' %}", nav_section='runs')
+
+        self.assertInHTML(
+            f'<a href="/runs/" aria-current="page" class="{NAV_LINK_CLASSES}">Runs</a>', html
+        )
+
+    def test_another_section_is_not_marked(self):
+        html = render("{% nav_link 'tracker:run_list' 'Runs' 'runs' %}", nav_section='home')
+
+        self.assertNotIn('aria-current', html)
+        self.assertIn('href="/runs/"', html)
+
+    def test_a_template_without_nav_section_marks_nothing(self):
+        self.assertNotIn('aria-current', render("{% nav_link 'tracker:home' 'Home' 'home' %}"))
+
+    def test_the_label_is_escaped(self):
+        html = render("{% nav_link 'tracker:home' label 'home' %}", label='<b>Home</b>')
+
+        self.assertIn('&lt;b&gt;Home&lt;/b&gt;', html)
+        self.assertNotIn('<b>', html)
+
+
+class UrlWithTagTests(SimpleTestCase):
+    def render_for(self, address, source):
+        request = RequestFactory().get(address)
+        return render(source, request=request)
+
+    def test_it_keeps_the_other_parameters_and_sets_the_new_one(self):
+        html = self.render_for('/runs/?dataset=digits&page=1', '{% url_with page=2 %}')
+
+        self.assertEqual(html, '?dataset=digits&amp;page=2')
+
+    def test_it_adds_a_parameter_that_was_not_there(self):
+        self.assertEqual(self.render_for('/runs/', '{% url_with page=3 %}'), '?page=3')
+
+    def test_none_removes_a_parameter(self):
+        html = self.render_for('/runs/?top=on&page=4', '{% url_with page=None %}')
+
+        self.assertEqual(html, '?top=on')
+
+    def test_values_are_encoded_and_escaped(self):
+        html = self.render_for('/runs/', "{% url_with q='a&b <c>' %}")
+
+        # urlencode() turns & into %26 and < into %3C, so nothing can break out of the href.
+        self.assertEqual(html, '?q=a%26b+%3Cc%3E')
+
+    def test_it_uses_variables_from_the_template(self):
+        request = RequestFactory().get('/runs/?optimizer=adam')
+        html = render('{% url_with page=number %}', request=request, number=5)
+
+        self.assertEqual(html, '?optimizer=adam&amp;page=5')
+
+
+class AccuracyBadgeTagTests(SimpleTestCase):
+    def level(self, accuracy):
+        html = render('{% accuracy_badge value %}', value=accuracy)
+        return re.search(r'data-level="(\w+)"', html).group(1)
+
+    def test_the_level_depends_on_the_thresholds(self):
+        self.assertEqual(self.level(TOP_ACCURACY), 'top')
+        self.assertEqual(self.level(99.5), 'top')
+        self.assertEqual(self.level(TOP_ACCURACY - 0.01), 'good')
+        self.assertEqual(self.level(GOOD_ACCURACY), 'good')
+        self.assertEqual(self.level(GOOD_ACCURACY - 0.01), 'low')
+        self.assertEqual(self.level(None), 'none')
+
+    def test_it_renders_its_own_template_with_the_formatted_value(self):
+        html = render('{% accuracy_badge value %}', value=98.666)
+
+        self.assertIn('98.7%', html)
+        self.assertIn('title="Top run: 98% or more"', html)
+        self.assertIn('bg-emerald-100', html)
+
+    def test_the_badge_only_sees_the_values_the_tag_returns(self):
+        # An inclusion tag renders its template with a new context, not the page's one.
+        html = render('{% accuracy_badge value %}{{ level }}', value=50, level='outside')
+
+        self.assertIn('data-level="low"', html)
+        self.assertTrue(html.strip().endswith('outside'))
+
+
+class TemplateLibraryTests(SimpleTestCase):
+    def test_a_template_must_load_the_library_first(self):
+        with self.assertRaises(TemplateSyntaxError):
+            Template('{{ 97|percent }}')
+
+        with self.assertRaises(TemplateSyntaxError):
+            Template("{% nav_link 'tracker:home' 'Home' 'home' %}")
+
+    def test_the_library_is_found_by_its_module_name(self):
+        Template('{% load runboard %}')
+
+
+class TemplateTagPageTests(LoggedInTestCase):
+    """The tags on the real pages."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = make_project(owner=self.owner)
+        self.top = make_run(self.project, name='top-run', accuracy=98.5)
+        make_run(self.project, name='low-run', accuracy=70.0)
+
+    def test_the_runs_table_shows_a_badge_for_each_run(self):
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertContains(response, 'data-level="top"', count=1)
+        self.assertContains(response, 'data-level="low"', count=1)
+        self.assertTemplateUsed(response, 'tracker/_accuracy_badge.html')
+
+    def test_the_project_list_uses_the_percent_filter(self):
+        response = self.client.get(reverse('tracker:project_list'))
+
+        self.assertContains(response, 'best 98.5%')
+
+    def test_a_run_name_is_escaped_on_the_page(self):
+        make_run(self.project, name='<script>alert(1)</script>', accuracy=60.0)
+
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertNotContains(response, '<script>alert(1)</script>')
+        self.assertContains(response, '&lt;script&gt;alert(1)&lt;/script&gt;')
+
+    def test_a_project_without_runs_shows_a_dash_for_the_best_accuracy(self):
+        empty = make_project(owner=self.owner, dataset=self.project.dataset, name='Empty')
+
+        response = self.client.get(reverse('tracker:project_detail', args=[empty.pk]))
+
+        self.assertContains(response, '—')
+        self.assertNotContains(response, 'None%')

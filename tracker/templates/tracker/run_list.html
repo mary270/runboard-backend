@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% load runboard %}
 
 {% block title %}Runs | {{ block.super }}{% endblock %}
 
@@ -25,7 +26,7 @@
     </div>
     <label class="flex items-center gap-2 py-2">
       {{ filter_form.top }}
-      {{ filter_form.top.label }} ({{ top_accuracy|floatformat:0 }}% or more)
+      {{ filter_form.top.label }} ({{ top_accuracy|percent:0 }} or more)
     </label>
     <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-700">Filter</button>
     {% if filter_form.has_changed %}

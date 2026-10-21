@@ -1,6 +1,7 @@
 import hashlib
 import re
 from io import StringIO
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.staticfiles import finders
@@ -13,6 +14,7 @@ from django.test import SimpleTestCase, TestCase
 from django.urls import resolve, reverse
 
 from . import views
+from .management.commands import train_runs
 from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
 
 User = get_user_model()
@@ -71,6 +73,20 @@ class UrlTests(SimpleTestCase):
 
         self.assertIs(match.func, views.dataset_detail)
         self.assertEqual(match.kwargs, {'slug': 'breast-cancer'})
+
+
+class HiddenLayersValidationTests(TestCase):
+    def test_bad_layer_sizes_are_refused_before_they_can_crash_training(self):
+        for value in ('wide', '128,64,', '', '0', '128, 64', '-5'):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    MLModel(name='Broken', hidden_layers=value).full_clean()
+                self.assertIn('hidden_layers', caught.exception.message_dict)
+
+    def test_good_layer_sizes_are_accepted(self):
+        for value in ('64', '128,64', '256,128,64'):
+            with self.subTest(value=value):
+                MLModel(name=f'MLP {value}', hidden_layers=value).full_clean()
 
 
 class ModelStrAndPropertyTests(TestCase):
@@ -475,6 +491,22 @@ class TrainRunsCommandTests(TestCase):
     def test_an_unknown_user_is_a_command_error(self):
         with self.assertRaisesMessage(CommandError, 'No user called "ghost"'):
             call_command('train_runs', username='ghost', quick=True, stdout=StringIO())
+
+    def test_a_run_and_its_tags_are_saved_together_or_not_at_all(self):
+        original = train_runs.find_or_create
+
+        def tags_fail(model, defaults=None, **lookup):
+            if model is Tag:
+                raise RuntimeError('the database went away')
+            return original(model, defaults, **lookup)
+
+        with (
+            patch.object(train_runs, 'find_or_create', side_effect=tags_fail),
+            self.assertRaises(RuntimeError),
+        ):
+            self.train()
+
+        self.assertFalse(Run.objects.exists())
 
     def test_it_saves_real_datasets_projects_and_runs(self):
         output = self.train()

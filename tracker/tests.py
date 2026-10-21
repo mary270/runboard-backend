@@ -17,6 +17,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models import ProtectedError
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.urls import resolve, reverse
+from django.utils import timezone
 
 from . import views
 from .forms import ProjectForm, RunFilterForm, RunForm
@@ -1777,6 +1778,39 @@ class DigitsMigrationTests(TransactionTestCase):
             features=10,
             classes=classes,
         )
+
+    def test_existing_projects_and_runs_keep_their_creation_time_as_last_updated(self):
+        old_apps = self.migrate_to([('tracker', '0001_initial')])
+        # The user table is not part of this rollback, so the current model creates the user.
+        owner = User.objects.create_user(username='old-owner')
+        dataset = self.make_plain_dataset(old_apps, 'digits', 10)
+        project = old_apps.get_model('tracker', 'Project').objects.create(
+            owner_id=owner.pk, dataset=dataset, name='Old project'
+        )
+        model = old_apps.get_model('tracker', 'MLModel').objects.create(
+            name='MLP 32', hidden_layers='32'
+        )
+        long_ago = timezone.now() - timedelta(days=30)
+        old_apps.get_model('tracker', 'Run').objects.create(
+            project=project,
+            ml_model=model,
+            name='old-run',
+            optimizer='adam',
+            learning_rate=0.01,
+            batch_size=32,
+            epochs=5,
+            accuracy=90.0,
+        )
+        for name in ('Project', 'Run'):
+            old_apps.get_model('tracker', name).objects.update(created_at=long_ago)
+
+        new_apps = self.migrate_to(self.after)
+
+        for name in ('Project', 'Run'):
+            with self.subTest(model=name):
+                row = new_apps.get_model('tracker', name).objects.get()
+                self.assertEqual(row.updated_at, row.created_at)
+                self.assertEqual(row.created_at, long_ago)
 
     def test_an_existing_digits_dataset_gets_an_8_by_8_image_size(self):
         old_apps = self.migrate_to(self.before)

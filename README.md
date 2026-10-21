@@ -226,7 +226,7 @@ Each topic also has its own section below, under "Django concepts used", with th
 | Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
 | Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
 | Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |
-| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS` | `templates/base.html`, `config/settings.py` |
+| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS`, `STATIC_ROOT` and `collectstatic` | `templates/base.html`, `config/settings.py` |
 | Highlighting the current page from a value the view puts in the context (`nav_section`) | `templates/_nav.html`, `NavSectionMixin` |
 | Custom 404 page | `templates/404.html` |
 | Models: field types, `Meta`, `__str__`, `@property`, `get_absolute_url` | `tracker/models.py` |

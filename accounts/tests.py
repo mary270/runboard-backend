@@ -189,6 +189,26 @@ class SignUpViewTests(TestCase):
         values.update(overrides)
         return values
 
+    def test_the_login_pages_sign_up_link_keeps_the_next_address(self):
+        response = self.client.get(reverse('accounts:login'), {'next': '/runs/'})
+
+        self.assertContains(response, f'href="{self.url}?next=/runs/"')
+
+    def test_the_sign_up_form_keeps_the_next_address(self):
+        response = self.client.get(self.url, {'next': '/runs/'})
+
+        self.assertContains(response, 'name="next" value="/runs/"')
+
+    def test_after_signing_up_the_visitor_goes_where_they_were_going(self):
+        response = self.client.post(self.url, self.data(next='/runs/'))
+
+        self.assertRedirects(response, '/runs/', fetch_redirect_response=False)
+
+    def test_an_address_on_another_site_is_not_followed_after_sign_up(self):
+        response = self.client.post(self.url, self.data(next='https://evil.example/steal/'))
+
+        self.assertRedirects(response, reverse('tracker:home'), fetch_redirect_response=False)
+
     def test_the_sign_up_page_shows_the_password_rules(self):
         response = self.client.get(self.url)
 

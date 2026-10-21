@@ -72,6 +72,13 @@ class TopRunAdmin(RunAdmin):
 
 @admin.register(TrainingJob)
 class TrainingJobAdmin(admin.ModelAdmin):
+    """Jobs can be looked at here, but not added.
+
+    A job only starts when its task is sent, which the project's "Train a network" page
+    does (with transaction.on_commit). A job added here would wait in Queued for ever,
+    with a read-only status that couldn't even be fixed by hand.
+    """
+
     list_display = ['pk', 'project', 'ml_model', 'optimizer', 'learning_rate', 'status', 'run']
     list_filter = ['status']
     list_select_related = ['project', 'ml_model', 'run']
@@ -85,3 +92,6 @@ class TrainingJobAdmin(admin.ModelAdmin):
         'created_at',
         'updated_at',
     ]
+
+    def has_add_permission(self, request):
+        return False

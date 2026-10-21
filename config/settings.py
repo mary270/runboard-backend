@@ -171,6 +171,11 @@ STATIC_URL = 'static/'
 # Project-wide static files (favicon, shared CSS or images) live in static/.
 STATICFILES_DIRS = [BASE_DIR / 'static']
 
+# Where `python manage.py collectstatic` gathers every static file for a real server
+# (ignored by Git). runserver serves static files itself only while DEBUG is on; in
+# production a web server, or WhiteNoise, serves this folder at STATIC_URL.
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
 
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration

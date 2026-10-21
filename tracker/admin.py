@@ -26,11 +26,11 @@ class MLModelAdmin(admin.ModelAdmin):
 
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
-    list_display = ['name', 'owner', 'dataset', 'created_at', 'updated_at']
+    list_display = ['name', 'owner', 'dataset', 'run_count', 'best_accuracy', 'updated_at']
     list_filter = ['dataset']
     search_fields = ['name', 'owner__username']
     # created_at and updated_at are set by Django, so they can be shown but not edited.
-    readonly_fields = ['created_at', 'updated_at']
+    readonly_fields = ['run_count', 'best_accuracy', 'created_at', 'updated_at']
 
 
 @admin.register(Tag)

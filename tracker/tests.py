@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django import forms
+from django.apps import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
@@ -18,11 +19,13 @@ from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models import ProtectedError
+from django.db.models.signals import post_delete, post_save, pre_save
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
 from django.utils import timezone
 
-from . import views
+from . import signals, views
 from .forms import ProjectForm, RunFilterForm, RunForm
 from .management.commands import train_runs
 from .models import (
@@ -75,6 +78,22 @@ def make_run(project, ml_model=None, name='mlp-32-adam', accuracy=95.0, **overri
     }
     values.update(overrides)
     return Run.objects.create(**values)
+
+
+def duplicate_run_values(project, name, **overrides):
+    """Keyword values for a Run, for code paths that skip save() such as bulk_create()."""
+    values = {
+        'project': project,
+        'ml_model': MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')[0],
+        'name': name,
+        'optimizer': Optimizer.ADAM,
+        'learning_rate': 0.01,
+        'batch_size': 32,
+        'epochs': 30,
+        'accuracy': 95.0,
+    }
+    values.update(overrides)
+    return values
 
 
 class LoggedInTestCase(TestCase):
@@ -262,8 +281,12 @@ class RelationshipTests(TestCase):
         project = make_project()
         make_run(project, name='same-name')
 
-        with self.assertRaises(IntegrityError), transaction.atomic():
+        # Run.save() validates, so a duplicate is a ValidationError before it reaches the
+        # database. The database constraint is the backstop for code that skips save().
+        with self.assertRaises(ValidationError):
             make_run(project, name='same-name')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Run.objects.bulk_create([Run(**duplicate_run_values(project, 'same-name'))])
 
         other_project = make_project(
             owner=project.owner, dataset=project.dataset, name='Another project'
@@ -1681,6 +1704,27 @@ class TopRunAdminTests(TestCase):
         self.assertContains(response, 'top-run')
         self.assertNotContains(response, 'ordinary-run')
 
+    def test_editing_a_run_in_the_top_runs_admin_updates_the_project_summary(self):
+        run = Run.objects.get(name='top-run')
+        values = {
+            'project': run.project_id,
+            'ml_model': run.ml_model_id,
+            'name': run.name,
+            'optimizer': run.optimizer,
+            'learning_rate': run.learning_rate,
+            'batch_size': run.batch_size,
+            'epochs': run.epochs,
+            'accuracy': 92.0,
+            'loss': run.loss,
+            'notes': run.notes,
+        }
+
+        response = self.client.post(reverse('admin:tracker_toprun_change', args=[run.pk]), values)
+
+        self.assertEqual(response.status_code, 302, getattr(response, 'context', None))
+        run.project.refresh_from_db()
+        self.assertEqual(run.project.best_accuracy, 92.0)
+
     def test_the_ordinary_run_section_lists_everything(self):
         response = self.client.get(reverse('admin:tracker_run_changelist'))
 
@@ -1890,3 +1934,601 @@ class DigitsMigrationTests(TransactionTestCase):
         module.attach_image_size_to_digits(new_apps, None)
 
         self.assertEqual(new_apps.get_model('tracker', 'ImageDataset').objects.count(), 1)
+
+
+class ModelValidatorTests(TestCase):
+    """Rules on the model are followed by every code path that validates it."""
+
+    def setUp(self):
+        self.project = make_project()
+
+    def test_the_learning_rate_validator_allows_only_values_above_zero_up_to_one(self):
+        for value, valid in [(0, False), (-0.5, False), (1.5, False), (1, True), (0.001, True)]:
+            with self.subTest(learning_rate=value):
+                run = Run(**duplicate_run_values(self.project, 'x', learning_rate=value))
+                try:
+                    run.full_clean()
+                except ValidationError as error:
+                    self.assertFalse(valid)
+                    self.assertIn('learning_rate', error.message_dict)
+                else:
+                    self.assertTrue(valid)
+
+    def test_the_run_name_validator_rejects_spaces_with_a_code(self):
+        run = Run(**duplicate_run_values(self.project, 'has spaces'))
+
+        with self.assertRaises(ValidationError) as caught:
+            run.full_clean()
+
+        error = caught.exception.error_dict['name'][0]
+        self.assertEqual(error.code, 'spaces_in_name')
+        self.assertIn('Use dashes instead of spaces', error.message)
+
+    def test_the_batch_size_cannot_be_larger_than_the_number_of_samples(self):
+        samples = self.project.dataset.samples
+        run = Run(**duplicate_run_values(self.project, 'big-batch', batch_size=samples + 1))
+
+        with self.assertRaises(ValidationError) as caught:
+            run.full_clean()
+
+        # The error is attached to the field, so forms and the admin show it there.
+        self.assertIn('batch_size', caught.exception.message_dict)
+        self.assertIn(str(samples), caught.exception.message_dict['batch_size'][0])
+
+    def test_a_batch_size_equal_to_the_number_of_samples_is_fine(self):
+        run = Run(
+            **duplicate_run_values(
+                self.project, 'whole-dataset', batch_size=self.project.dataset.samples
+            )
+        )
+
+        run.full_clean()
+
+    def test_the_batch_size_rule_is_skipped_when_there_is_no_project_yet(self):
+        run = Run(**duplicate_run_values(self.project, 'x'))
+        run.project = None
+
+        with self.assertRaises(ValidationError) as caught:
+            run.full_clean()
+
+        self.assertIn('project', caught.exception.message_dict)
+        self.assertNotIn('batch_size', caught.exception.message_dict)
+
+    def test_the_model_rules_apply_to_the_form_without_any_form_code(self):
+        user = self.project.owner
+        data = {
+            'project': self.project.pk,
+            'ml_model': duplicate_run_values(self.project, 'x')['ml_model'].pk,
+            'name': 'big-batch',
+            'optimizer': 'adam',
+            'learning_rate': '0.01',
+            'batch_size': str(self.project.dataset.samples + 5),
+            'epochs': '10',
+            'accuracy': '90',
+        }
+
+        form = RunForm(data, user=user)
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('larger than the number of samples', form.errors['batch_size'][0])
+
+    def test_an_image_dataset_needs_one_feature_per_pixel(self):
+        wrong = ImageDataset(
+            slug='d',
+            name='D',
+            source='s',
+            task='t',
+            samples=10,
+            features=63,
+            classes=10,
+            image_width=8,
+            image_height=8,
+        )
+        right = ImageDataset(
+            slug='e',
+            name='E',
+            source='s',
+            task='t',
+            samples=10,
+            features=64,
+            classes=10,
+            image_width=8,
+            image_height=8,
+        )
+
+        with self.assertRaises(ValidationError) as caught:
+            wrong.full_clean()
+        right.full_clean()
+
+        self.assertIn('features', caught.exception.message_dict)
+        self.assertIn('8x8 images have 64 features', caught.exception.message_dict['features'][0])
+
+
+class DatabaseConstraintTests(TestCase):
+    """The same rules, enforced by the database even when validation is skipped."""
+
+    def setUp(self):
+        self.project = make_project()
+
+    def insert_without_validation(self, name='sneaky', **overrides):
+        # bulk_create() does not call save() or full_clean().
+        Run.objects.bulk_create([Run(**duplicate_run_values(self.project, name, **overrides))])
+
+    def test_the_database_rejects_bad_values_that_skip_validation(self):
+        bad_values = {
+            'accuracy over 100': {'accuracy': 150},
+            'negative accuracy': {'accuracy': -1},
+            'learning rate of zero': {'learning_rate': 0},
+            'learning rate above one': {'learning_rate': 2},
+            'batch size of zero': {'batch_size': 0},
+            'zero epochs': {'epochs': 0},
+            'negative loss': {'loss': -0.5},
+        }
+        for reason, overrides in bad_values.items():
+            with self.subTest(reason), self.assertRaises(IntegrityError), transaction.atomic():
+                self.insert_without_validation(**overrides)
+
+        self.assertEqual(Run.objects.count(), 0)
+
+    def test_good_values_and_a_missing_loss_pass(self):
+        self.insert_without_validation(loss=None)
+        self.insert_without_validation(name='sneaky-2', accuracy=100, loss=0, learning_rate=1)
+
+        self.assertEqual(Run.objects.count(), 2)
+
+    def test_a_constraint_can_validate_an_object_with_its_friendly_message(self):
+        # The field validators catch these values first when full_clean() runs, so the
+        # constraint is asked directly. Its message is what violation_error_message sets.
+        constraint = next(c for c in Run._meta.constraints if c.name == 'run_loss_not_negative')
+        run = Run(**duplicate_run_values(self.project, 'x', loss=-0.5))
+
+        with self.assertRaises(ValidationError) as caught:
+            constraint.validate(Run, run)
+
+        self.assertEqual(caught.exception.messages, ['The loss cannot be negative.'])
+
+    def test_a_constraint_accepts_a_good_object(self):
+        constraint = next(c for c in Run._meta.constraints if c.name == 'run_loss_not_negative')
+
+        constraint.validate(Run, Run(**duplicate_run_values(self.project, 'x', loss=0.1)))
+        constraint.validate(Run, Run(**duplicate_run_values(self.project, 'y', loss=None)))
+
+
+class RunSaveTests(TestCase):
+    """Run.save() tidies the name and validates before it saves."""
+
+    def setUp(self):
+        self.project = make_project()
+
+    def test_save_validates_every_time(self):
+        with self.assertRaises(ValidationError):
+            Run.objects.create(**duplicate_run_values(self.project, 'x', accuracy=150))
+
+        self.assertEqual(Run.objects.count(), 0)
+
+    def test_save_removes_spaces_at_the_ends_of_the_name_before_validating(self):
+        run = Run.objects.create(**duplicate_run_values(self.project, '  tidy-name  '))
+
+        self.assertEqual(run.name, 'tidy-name')
+        self.assertTrue(Run.objects.filter(name='tidy-name').exists())
+
+    def test_a_name_with_spaces_inside_is_still_rejected(self):
+        with self.assertRaises(ValidationError):
+            Run.objects.create(**duplicate_run_values(self.project, 'two words'))
+
+    def test_a_name_of_only_spaces_is_rejected_as_blank(self):
+        with self.assertRaises(ValidationError) as caught:
+            Run.objects.create(**duplicate_run_values(self.project, '   '))
+
+        self.assertIn('name', caught.exception.message_dict)
+
+    def test_updating_a_valid_run_still_works(self):
+        run = make_run(self.project, name='keep', accuracy=90)
+
+        run.accuracy = 95
+        run.save()
+        run.refresh_from_db()
+
+        self.assertEqual(run.accuracy, 95)
+
+    def test_bulk_create_skips_save_and_its_validation(self):
+        # Nothing checks the name here, which is why the database constraints matter.
+        Run.objects.bulk_create([Run(**duplicate_run_values(self.project, ' padded '))])
+
+        self.assertTrue(Run.objects.filter(name=' padded ').exists())
+
+    def test_save_works_through_the_proxy_model_too(self):
+        run = TopRun.objects.create(**duplicate_run_values(self.project, 'via-proxy', accuracy=99))
+
+        self.assertEqual(Run.objects.get(name='via-proxy').pk, run.pk)
+        with self.assertRaises(ValidationError):
+            TopRun.objects.create(**duplicate_run_values(self.project, 'bad', accuracy=999))
+
+
+class DatasetSlugTests(TestCase):
+    """Dataset.save() builds the slug from the name when there is none."""
+
+    def test_a_long_name_gives_a_slug_that_fits_and_passes_validation(self):
+        long_name = 'A dataset with a really long descriptive name ' * 2  # 94 characters
+        first = self.make(long_name)
+        second = self.make(long_name)
+
+        for dataset in (first, second):
+            with self.subTest(slug=dataset.slug):
+                self.assertLessEqual(len(dataset.slug), 50)
+                dataset.full_clean()
+        self.assertNotEqual(first.slug, second.slug)
+        self.assertTrue(second.slug.endswith('-2'))
+
+    def make(self, name, slug='', **overrides):
+        values = {
+            'name': name,
+            'slug': slug,
+            'source': 's',
+            'task': 't',
+            'samples': 10,
+            'features': 2,
+            'classes': 2,
+        }
+        values.update(overrides)
+        return Dataset.objects.create(**values)
+
+    def test_a_blank_slug_is_built_from_the_name(self):
+        self.assertEqual(self.make('Handwritten digits').slug, 'handwritten-digits')
+
+    def test_a_slug_that_is_given_is_kept(self):
+        self.assertEqual(self.make('Handwritten digits', slug='my-own-slug').slug, 'my-own-slug')
+
+    def test_a_taken_slug_gets_a_number(self):
+        first = self.make('Digits')
+        second = self.make('Digits')
+        third = self.make('digits')
+
+        self.assertEqual([first.slug, second.slug, third.slug], ['digits', 'digits-2', 'digits-3'])
+
+    def test_saving_again_does_not_change_the_slug(self):
+        dataset = self.make('Digits')
+
+        dataset.name = 'Handwritten digits'
+        dataset.save()
+        dataset.refresh_from_db()
+
+        self.assertEqual(dataset.slug, 'digits')
+
+    def test_a_name_with_no_letters_still_gets_a_slug(self):
+        self.assertEqual(self.make('!!!').slug, 'dataset')
+
+    def test_the_child_model_uses_the_same_save(self):
+        images = ImageDataset.objects.create(
+            name='Tiny images',
+            source='s',
+            task='t',
+            samples=10,
+            features=4,
+            classes=2,
+            image_width=2,
+            image_height=2,
+        )
+
+        self.assertEqual(images.slug, 'tiny-images')
+        self.assertEqual(Dataset.objects.get(slug='tiny-images').image_size, (2, 2))
+
+
+class ProjectSummarySignalTests(TestCase):
+    """Saving and deleting runs keeps run_count and best_accuracy on the project right."""
+
+    def setUp(self):
+        self.project = make_project()
+
+    def summary(self, project=None):
+        project = project or self.project
+        project.refresh_from_db()
+        return project.run_count, project.best_accuracy
+
+    def test_a_new_project_has_an_empty_summary(self):
+        self.assertEqual(self.summary(), (0, None))
+
+    def test_creating_runs_updates_the_count_and_the_best_accuracy(self):
+        make_run(self.project, name='a', accuracy=90)
+        self.assertEqual(self.summary(), (1, 90))
+
+        make_run(self.project, name='b', accuracy=97.5)
+        make_run(self.project, name='c', accuracy=80)
+
+        self.assertEqual(self.summary(), (3, 97.5))
+
+    def test_changing_a_runs_accuracy_updates_the_best(self):
+        run = make_run(self.project, name='a', accuracy=90)
+        make_run(self.project, name='b', accuracy=95)
+
+        run.accuracy = 99
+        run.save()
+
+        self.assertEqual(self.summary(), (2, 99))
+
+    def test_lowering_the_best_run_lowers_the_best_accuracy(self):
+        best = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=95)
+
+        best.accuracy = 50
+        best.save()
+
+        self.assertEqual(self.summary(), (2, 95))
+
+    def test_deleting_a_run_updates_the_summary(self):
+        best = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=95)
+
+        best.delete()
+
+        self.assertEqual(self.summary(), (1, 95))
+
+    def test_deleting_the_last_run_resets_the_summary(self):
+        run = make_run(self.project, name='a', accuracy=99)
+
+        run.delete()
+
+        self.assertEqual(self.summary(), (0, None))
+
+    def test_moving_a_run_updates_both_projects(self):
+        other = make_project(owner=self.project.owner, dataset=self.project.dataset, name='Other')
+        run = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=90)
+        self.assertEqual(self.summary(), (2, 99))
+
+        run.project = other
+        run.save()
+
+        # pre_save remembered the old project, so it is refreshed as well as the new one.
+        self.assertEqual(self.summary(), (1, 90))
+        self.assertEqual(self.summary(other), (1, 99))
+
+    def test_lowering_a_run_through_the_top_run_proxy_updates_the_summary(self):
+        run = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=95)
+        top = TopRun.objects.get(pk=run.pk)
+
+        top.accuracy = 90
+        top.save()
+
+        self.assertEqual(self.summary(), (2, 95))
+
+    def test_deleting_a_run_through_the_top_run_proxy_updates_the_summary(self):
+        run = make_run(self.project, name='a', accuracy=99)
+        make_run(self.project, name='b', accuracy=95)
+
+        TopRun.objects.get(pk=run.pk).delete()
+
+        self.assertEqual(self.summary(), (1, 95))
+
+    def test_moving_a_run_through_the_top_run_proxy_updates_both_projects(self):
+        other = make_project(owner=self.project.owner, dataset=self.project.dataset, name='Other')
+        run = make_run(self.project, name='a', accuracy=99)
+        top = TopRun.objects.get(pk=run.pk)
+
+        top.project = other
+        top.save()
+
+        self.assertEqual(self.summary(), (0, None))
+        self.assertEqual(self.summary(other), (1, 99))
+
+    def test_deleting_a_project_with_runs_does_not_fail(self):
+        make_run(self.project, name='a')
+        make_run(self.project, name='b')
+
+        self.project.delete()
+
+        self.assertEqual(Run.objects.count(), 0)
+
+    def test_deleting_runs_through_a_queryset_still_sends_the_signal(self):
+        make_run(self.project, name='a', accuracy=90)
+        make_run(self.project, name='b', accuracy=95)
+
+        Run.objects.filter(name='b').delete()
+
+        self.assertEqual(self.summary(), (1, 90))
+
+    def test_the_summary_refresh_does_not_change_the_projects_updated_at(self):
+        before = Project.objects.get(pk=self.project.pk).updated_at
+
+        make_run(self.project, name='a')
+
+        self.assertEqual(Project.objects.get(pk=self.project.pk).updated_at, before)
+
+    def test_bulk_create_sends_no_signals_so_the_summary_goes_stale(self):
+        Run.objects.bulk_create([Run(**duplicate_run_values(self.project, 'bulk-1', accuracy=96))])
+
+        self.assertEqual(self.summary(), (0, None))
+
+        Project.refresh_summary(self.project.pk)
+
+        self.assertEqual(self.summary(), (1, 96))
+
+    def test_queryset_update_sends_no_signals_either(self):
+        make_run(self.project, name='a', accuracy=90)
+
+        Run.objects.filter(name='a').update(accuracy=99)
+
+        self.assertEqual(self.summary(), (1, 90))
+
+    def test_refreshing_a_project_that_does_not_exist_does_nothing(self):
+        Project.refresh_summary(999999)
+
+    def test_fixture_loading_is_ignored(self):
+        run = make_run(self.project, name='a', accuracy=90)
+        Run.objects.filter(pk=run.pk).update(accuracy=99)
+
+        # raw=True is what Django passes while it loads a fixture.
+        signals.refresh_summary_after_save(sender=Run, instance=run, created=False, raw=True)
+        self.assertEqual(self.summary(), (1, 90))
+
+        signals.refresh_summary_after_save(sender=Run, instance=run, created=False, raw=False)
+        self.assertEqual(self.summary(), (1, 99))
+
+    def test_pre_save_remembers_the_previous_project(self):
+        other = make_project(owner=self.project.owner, dataset=self.project.dataset, name='Other')
+        run = make_run(self.project, name='a')
+
+        run.project = other
+        signals.remember_previous_project(sender=Run, instance=run, raw=False)
+
+        self.assertEqual(run._previous_project_id, self.project.pk)
+
+    def test_pre_save_remembers_nothing_for_a_new_run(self):
+        run = Run(**duplicate_run_values(self.project, 'new'))
+
+        signals.remember_previous_project(sender=Run, instance=run, raw=False)
+
+        self.assertIsNone(run._previous_project_id)
+
+
+class SignalRegistrationTests(TestCase):
+    def test_the_receivers_are_connected_to_the_run_model(self):
+        self.assertTrue(pre_save.has_listeners(Run))
+        self.assertTrue(post_save.has_listeners(Run))
+        self.assertTrue(post_delete.has_listeners(Run))
+
+    def test_the_receivers_are_connected_to_every_proxy_of_run_too(self):
+        proxies = [
+            model
+            for model in apps.get_app_config('tracker').get_models()
+            if model._meta.proxy and issubclass(model, Run)
+        ]
+
+        self.assertIn(TopRun, proxies)
+        for model in proxies:
+            for signal in (pre_save, post_save, post_delete):
+                with self.subTest(model=model.__name__, signal=signal):
+                    self.assertTrue(signal.has_listeners(model))
+
+    def test_a_run_save_refreshes_the_summary_once_not_once_per_model(self):
+        project = make_project()
+
+        with patch.object(Project, 'refresh_summary') as refresh:
+            make_run(project, name='a', accuracy=90)
+
+        refresh.assert_called_once_with(project.pk)
+
+    def test_receivers_can_be_disconnected_which_shows_the_model_does_not_depend_on_them(self):
+        project = make_project()
+        post_save.disconnect(
+            sender=Run, dispatch_uid=signals.dispatch_uid('refresh_summary_after_save', Run)
+        )
+        try:
+            make_run(project, name='quiet', accuracy=90)
+            project.refresh_from_db()
+            self.assertEqual(project.run_count, 0)
+        finally:
+            post_save.connect(
+                signals.refresh_summary_after_save,
+                sender=Run,
+                dispatch_uid=signals.dispatch_uid('refresh_summary_after_save', Run),
+            )
+
+        make_run(project, name='loud', accuracy=95)
+        project.refresh_from_db()
+        self.assertEqual(project.run_count, 2)
+
+    def test_connecting_with_the_same_dispatch_uid_twice_registers_it_once(self):
+        project = make_project()
+        post_save.connect(
+            signals.refresh_summary_after_save,
+            sender=Run,
+            dispatch_uid=signals.dispatch_uid('refresh_summary_after_save', Run),
+        )
+
+        make_run(project, name='a')
+
+        project.refresh_from_db()
+        self.assertEqual(project.run_count, 1)
+
+
+class ProjectSummaryPageTests(LoggedInTestCase):
+    def test_the_project_list_shows_the_stored_summary_without_touching_the_runs_table(self):
+        first = make_project(name='First')
+        second = make_project(owner=first.owner, dataset=first.dataset, name='Second')
+        make_run(first, name='a', accuracy=90)
+        make_run(first, name='b', accuracy=97.5)
+        make_run(second, name='c', accuracy=80)
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(reverse('tracker:project_list'))
+
+        # Before the summary was stored, every project cost a count and a best-run query.
+        run_queries = [q['sql'] for q in queries.captured_queries if 'tracker_run' in q['sql']]
+        self.assertEqual(run_queries, [])
+        self.assertContains(response, '2 runs')
+        self.assertContains(response, 'best 97.5%')
+        self.assertContains(response, '1 run')
+
+    def test_a_project_without_runs_shows_no_best_accuracy(self):
+        make_project()
+
+        response = self.client.get(reverse('tracker:project_list'))
+
+        self.assertContains(response, '0 runs')
+        self.assertNotContains(response, 'best')
+
+    def test_the_summary_is_read_only_in_the_admin(self):
+        project = make_project()
+        make_run(project, name='a', accuracy=90)
+        admin = User.objects.create_superuser(username='admin', password='a-strong-passphrase')
+        self.client.force_login(admin)
+
+        response = self.client.get(reverse('admin:tracker_project_change', args=[project.pk]))
+
+        self.assertContains(response, 'Run count')
+        self.assertNotContains(response, 'name="run_count"')
+
+
+class ProjectSummaryMigrationTests(TransactionTestCase):
+    """The data migration that fills the summary for projects that already have runs."""
+
+    users = ('accounts', '0002_user_bio_user_display_name_user_institution')
+    before = [('tracker', '0004_validation_and_project_summary'), users]
+    after = [('tracker', '0005_backfill_project_summaries'), users]
+
+    def migrate_to(self, targets):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(targets)
+        return executor.loader.project_state(targets).apps
+
+    def tearDown(self):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
+
+    def test_existing_projects_get_their_run_count_and_best_accuracy(self):
+        old_apps = self.migrate_to(self.before)
+        User = old_apps.get_model('accounts', 'User')
+        Dataset = old_apps.get_model('tracker', 'Dataset')
+        Project = old_apps.get_model('tracker', 'Project')
+        Run = old_apps.get_model('tracker', 'Run')
+        MLModel = old_apps.get_model('tracker', 'MLModel')
+        owner = User.objects.create(username='maryam')
+        dataset = Dataset.objects.create(
+            slug='d', name='D', source='s', task='t', samples=100, features=2, classes=2
+        )
+        model = MLModel.objects.create(name='MLP 32', hidden_layers='32')
+        full = Project.objects.create(owner=owner, dataset=dataset, name='Full')
+        empty = Project.objects.create(owner=owner, dataset=dataset, name='Empty')
+        for name, accuracy in [('a', 90.0), ('b', 97.5)]:
+            Run.objects.create(
+                project=full,
+                ml_model=model,
+                name=name,
+                optimizer='adam',
+                learning_rate=0.01,
+                batch_size=32,
+                epochs=10,
+                accuracy=accuracy,
+            )
+
+        new_apps = self.migrate_to(self.after)
+
+        Project = new_apps.get_model('tracker', 'Project')
+        filled = Project.objects.get(pk=full.pk)
+        self.assertEqual((filled.run_count, filled.best_accuracy), (2, 97.5))
+        untouched = Project.objects.get(pk=empty.pk)
+        self.assertEqual((untouched.run_count, untouched.best_accuracy), (0, None))

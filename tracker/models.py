@@ -15,7 +15,11 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import Q
 from django.urls import reverse
+from django.utils.text import slugify
+
+from .validators import validate_learning_rate, validate_run_name
 
 
 class TimeStampedModel(models.Model):
@@ -38,7 +42,8 @@ class TimeStampedModel(models.Model):
 class Dataset(models.Model):
     """A real dataset the experiments are trained on."""
 
-    slug = models.SlugField(unique=True)
+    # Blank is allowed: save() builds the slug from the name when none is given.
+    slug = models.SlugField(unique=True, blank=True)
     name = models.CharField(max_length=100)
     source = models.CharField(max_length=200)
     task = models.CharField(max_length=200)
@@ -52,8 +57,30 @@ class Dataset(models.Model):
     def __str__(self):
         return self.name
 
+    def save(self, *args, **kwargs):
+        """Fill in the slug from the name if there is none, then save as usual."""
+        if not self.slug:
+            self.slug = self._unique_slug()
+        super().save(*args, **kwargs)
+
     def get_absolute_url(self):
         return reverse('tracker:dataset_detail', args=[self.slug])
+
+    def _unique_slug(self):
+        """slugify(name), or slugify(name)-2, -3 and so on if that slug is already taken.
+
+        The name can be longer than the slug field allows (100 against 50 characters), so
+        the slug is cut to fit, leaving room for the -N suffix. Otherwise it would save,
+        and then full_clean() and the admin would refuse the dataset.
+        """
+        max_length = self._meta.get_field('slug').max_length
+        base = (slugify(self.name) or 'dataset')[:max_length].strip('-')
+        slug, number = base, 2
+        while Dataset.objects.filter(slug=slug).exclude(pk=self.pk).exists():
+            suffix = f'-{number}'
+            slug = base[: max_length - len(suffix)].strip('-') + suffix
+            number += 1
+        return slug
 
     @property
     def is_binary(self):
@@ -85,6 +112,21 @@ class ImageDataset(Dataset):
 
     image_width = models.PositiveIntegerField()
     image_height = models.PositiveIntegerField()
+
+    def clean(self):
+        """A rule across fields: one feature per pixel, so width x height = features."""
+        super().clean()
+        if self.image_width and self.image_height and self.features:
+            if self.pixels != self.features:
+                raise ValidationError(
+                    {
+                        'features': (
+                            f'{self.image_width}x{self.image_height} images have {self.pixels} '
+                            f'features (one per pixel), not {self.features}.'
+                        )
+                    },
+                    code='features_do_not_match_image_size',
+                )
 
     @property
     def pixels(self):
@@ -140,6 +182,10 @@ class Project(TimeStampedModel):
     # on_delete=PROTECT: a dataset that projects use cannot be deleted.
     dataset = models.ForeignKey(Dataset, on_delete=models.PROTECT, related_name='projects')
     name = models.CharField(max_length=100)
+    # A summary of the project's runs, kept up to date by the signals in signals.py. It is
+    # stored so that listing projects does not need two queries for every project.
+    run_count = models.PositiveIntegerField(default=0, editable=False)
+    best_accuracy = models.FloatField(null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ['name']
@@ -162,6 +208,19 @@ class Project(TimeStampedModel):
         name). The pages and this property then always agree on which run is best.
         """
         return self.runs.order_by(*Run._meta.ordering).first()
+
+    @classmethod
+    def refresh_summary(cls, project_id):
+        """Recalculate run_count and best_accuracy from the project's runs.
+
+        The signals call this after a run is saved or deleted. Call it by hand after
+        bulk_create() or QuerySet.update(), which send no signals. It takes an id and uses
+        update() on a filter, so it is harmless if the project no longer exists, and it does
+        not change the project's updated_at.
+        """
+        runs = Run.objects.filter(project_id=project_id)
+        best = runs.order_by('-accuracy').values_list('accuracy', flat=True).first()
+        cls.objects.filter(pk=project_id).update(run_count=runs.count(), best_accuracy=best)
 
 
 class Tag(models.Model):
@@ -192,9 +251,9 @@ class Run(TimeStampedModel):
 
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='runs')
     ml_model = models.ForeignKey(MLModel, on_delete=models.PROTECT, related_name='runs')
-    name = models.CharField(max_length=100)
+    name = models.CharField(max_length=100, validators=[validate_run_name])
     optimizer = models.CharField(max_length=10, choices=Optimizer.choices)
-    learning_rate = models.FloatField(validators=[MinValueValidator(0.0)])
+    learning_rate = models.FloatField(validators=[validate_learning_rate])
     batch_size = models.PositiveIntegerField(validators=[MinValueValidator(1)])
     epochs = models.PositiveIntegerField(validators=[MinValueValidator(1)])
     accuracy = models.FloatField(
@@ -212,13 +271,67 @@ class Run(TimeStampedModel):
         ordering = ['-accuracy', 'name']
         constraints = [
             models.UniqueConstraint(fields=['project', 'name'], name='unique_run_name_per_project'),
+            # Database-level checks. They protect the table even from code that skips
+            # validation, such as bulk_create() or QuerySet.update().
+            models.CheckConstraint(
+                condition=Q(accuracy__gte=0) & Q(accuracy__lte=100),
+                name='run_accuracy_between_0_and_100',
+                violation_error_message='Accuracy must be between 0 and 100.',
+            ),
+            models.CheckConstraint(
+                condition=Q(learning_rate__gt=0) & Q(learning_rate__lte=1),
+                name='run_learning_rate_above_0_up_to_1',
+                violation_error_message='The learning rate must be above 0 and at most 1.',
+            ),
+            models.CheckConstraint(
+                condition=Q(batch_size__gte=1) & Q(epochs__gte=1),
+                name='run_batch_size_and_epochs_at_least_1',
+                violation_error_message='The batch size and the epochs must be at least 1.',
+            ),
+            models.CheckConstraint(
+                condition=Q(loss__isnull=True) | Q(loss__gte=0),
+                name='run_loss_not_negative',
+                violation_error_message='The loss cannot be negative.',
+            ),
         ]
 
     def __str__(self):
         return f'{self.name} ({self.accuracy_percent})'
 
+    def save(self, *args, **kwargs):
+        """Tidy the name, check every rule, then save.
+
+        Tidying comes first, so the checks see the final value. full_clean() is not called
+        by save() on its own. Calling it here means every Run.objects.create() and save() is
+        validated, not just the ones that come from a form. bulk_create() and update() still
+        skip this method, which is why the database constraints above exist.
+        """
+        self.name = self.name.strip()
+        self.full_clean()
+        super().save(*args, **kwargs)
+
     def get_absolute_url(self):
         return reverse('tracker:run_detail', args=[self.pk])
+
+    def clean(self):
+        """A rule that involves more than one field, or another model.
+
+        full_clean() calls this after the fields are checked. An error given as a
+        dictionary is attached to that field, so forms and the admin show it there.
+        """
+        super().clean()
+        if self.project_id and self.batch_size is not None:
+            samples = self.project.dataset.samples
+            if self.batch_size > samples:
+                raise ValidationError(
+                    {
+                        'batch_size': (
+                            f'The batch size ({self.batch_size}) is larger than the number of '
+                            f'samples in this dataset ({samples}).'
+                        )
+                    },
+                    code='batch_size_too_large',
+                )
 
     @property
     def accuracy_percent(self):

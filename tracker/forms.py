@@ -88,16 +88,3 @@ class RunForm(TailwindFormMixin, forms.ModelForm):
         super().__init__(*args, **kwargs)
         # Only offer the projects that belong to this user.
         self.fields['project'].queryset = Project.objects.filter(owner=user)
-
-    def clean_name(self):
-        name = self.cleaned_data['name'].strip()
-        if ' ' in name:
-            raise ValidationError('Use dashes instead of spaces, for example mlp-64-adam.')
-        return name
-
-    def clean_learning_rate(self):
-        learning_rate = self.cleaned_data['learning_rate']
-        # The model only requires 0 or more; a learning rate of 0 never trains anything.
-        if learning_rate <= 0 or learning_rate > 1:
-            raise ValidationError('Enter a learning rate above 0 and at most 1.')
-        return learning_rate

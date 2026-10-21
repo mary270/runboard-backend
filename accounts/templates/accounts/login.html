@@ -28,7 +28,8 @@
 
     <p class="mt-6 text-sm text-slate-600 dark:text-slate-400">
       No account yet?
-      <a href="{% url 'accounts:signup' %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Sign up</a>
+      {# Pass ?next= on, so signing up instead of logging in still ends where the visitor was going. #}
+      <a href="{% url 'accounts:signup' %}{% if next %}?next={{ next|urlencode }}{% endif %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Sign up</a>
     </p>
   </div>
 {% endblock %}

@@ -79,6 +79,7 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 ```
 config/        The Django project: settings, root URLs, WSGI and ASGI entry points
 accounts/      App for users. Holds the custom user model
+tracker/       App for the tracker itself: pages, and later projects and runs
 manage.py      Command-line tool for every Django command
 ```
 
@@ -95,7 +96,24 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Custom user model (`AbstractUser`, `AUTH_USER_MODEL`) | `accounts/models.py`, `config/settings.py` |
 | Migrations | `accounts/migrations/0001_initial.py` |
 | Admin site | `accounts/admin.py` |
-| Tests with `TestCase` and the test client | `accounts/tests.py` |
+| Tests with `TestCase` and the test client | `accounts/tests.py`, `tracker/tests.py` |
+| URL routing: `path()`, `include()`, `app_name` namespaces, named URLs | `config/urls.py`, `tracker/urls.py` |
+| URL parameters with path converters (`<slug:slug>`) | `tracker/urls.py`, `dataset_detail` in `tracker/views.py` |
+| Function-based views: `HttpResponse`, `JsonResponse`, `redirect`, `Http404`, `reverse` | `tracker/views.py` |
+| A permanent redirect (301) with `redirect(..., permanent=True)` | `legacy_home` in `tracker/views.py` |
+| Allowing only GET and HEAD with `@require_safe` (others get a 405) | `tracker/views.py`, `ReadOnlyViewTests` |
+
+### Pages so far
+
+| Address | View | What it shows |
+|---|---|---|
+| `/` | `home` | Welcome page |
+| `/home/` | `legacy_home` | Redirects to `/` |
+| `/about/` | `about` | What RunBoard is |
+| `/datasets/` | `dataset_list` | The real datasets the experiments use |
+| `/datasets/<slug>/` | `dataset_detail` | One dataset, or a 404 if the slug is unknown |
+| `/health/` | `health` | `{"status": "ok"}` as JSON |
+| `/admin/` | Django admin | Admin site |
 
 ### Why the custom user model is in the first PR
 

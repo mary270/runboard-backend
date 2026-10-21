@@ -1,0 +1,51 @@
+{% extends 'base.html' %}
+
+{% block title %}Runs | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <h1 class="text-xl font-semibold sm:text-2xl">Runs</h1>
+  <p class="mt-2 text-slate-600 dark:text-slate-400">
+    Every training run, best accuracy first.
+  </p>
+
+  {# A plain GET form: submitting it puts the choices in the address, e.g. ?dataset=digits. #}
+  <form method="get" class="mt-4 flex flex-wrap items-end gap-3 text-sm">
+    <label class="flex flex-col gap-1">
+      <span class="text-xs text-slate-500 dark:text-slate-400">Dataset</span>
+      <select name="dataset" class="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+        <option value="">All datasets</option>
+        {% for dataset in datasets %}
+          <option value="{{ dataset.slug }}" {% if dataset.slug == selected_dataset %}selected{% endif %}>{{ dataset.name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="flex flex-col gap-1">
+      <span class="text-xs text-slate-500 dark:text-slate-400">Optimizer</span>
+      <select name="optimizer" class="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+        <option value="">All optimizers</option>
+        {% for value, label in optimizers %}
+          <option value="{{ value }}" {% if value == selected_optimizer %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-700">Filter</button>
+    {% if selected_dataset or selected_optimizer %}
+      <a href="{% url 'tracker:run_list' %}" class="px-2 py-2 text-indigo-600 hover:underline dark:text-indigo-400">Clear filters</a>
+    {% endif %}
+  </form>
+
+  <p class="mt-4 text-sm text-slate-600 dark:text-slate-400">
+    {{ page_obj.paginator.count }} run{{ page_obj.paginator.count|pluralize }}
+  </p>
+
+  <div class="mt-2">
+    {% if runs %}
+      {% include 'tracker/_runs_table.html' with runs=runs show_project=True %}
+      {% include 'tracker/_pagination.html' %}
+    {% else %}
+      <div class="rounded-xl border border-dashed border-slate-300 px-6 py-10 text-center text-sm text-slate-500 dark:border-slate-700">
+        No runs match these filters.
+      </div>
+    {% endif %}
+  </div>
+{% endblock %}

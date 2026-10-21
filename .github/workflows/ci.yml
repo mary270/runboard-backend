@@ -1,0 +1,49 @@
+name: CI
+
+# Runs on every pull request (whatever branch it targets, so stacked PRs are checked
+# too) and on every push to main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# The job only reads the code. A read-only token means that even a compromised package
+# installed by pip can't push code or edit pull requests with it.
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    # DEBUG is off by default, which needs a real secret key. CI is a development
+    # environment, so it turns DEBUG on like .env.example does.
+    env:
+      DJANGO_DEBUG: 'true'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Check formatting
+        run: ruff format --check .
+
+      - name: Django system check
+        run: python manage.py check
+
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Test
+        run: python manage.py test

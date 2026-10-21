@@ -83,9 +83,11 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'django.contrib.humanize',  # template filters such as intcomma (1797 -> 1,797)
+    'rest_framework',  # Django REST Framework, for the API the React frontend uses
     # Project apps
     'accounts',
     'tracker',
+    'api',
 ]
 
 MIDDLEWARE = [
@@ -266,10 +268,26 @@ RATE_LIMITS = {
     'login_failures': (50, 3600),  # failed logins per account from any address, per hour
     'signup': (5, 3600),  # new accounts per address, per hour
     'api': (120, 60),  # API requests per key, per minute
+    'api_v1': (300, 60),  # REST API requests per key or user, per minute (api/throttling.py)
 }
 if TESTING:
     RATE_LIMITS = {}
 
+
+# Django REST Framework (the api app, under /api/v1/)
+# https://www.django-rest-framework.org/api-guide/settings/
+
+REST_FRAMEWORK = {
+    # A script's API key first, then the browser's session cookie (see api/authentication.py).
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'api.authentication.ApiKeyAuthentication',
+        'rest_framework.authentication.SessionAuthentication',
+    ],
+    # Nothing is open to visitors who are not logged in. Each view adds its role checks.
+    'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
+    'DEFAULT_THROTTLE_CLASSES': ['api.throttling.RateLimitThrottle'],
+    'DEFAULT_PAGINATION_CLASS': 'api.pagination.RunBoardPagination',
+}
 
 # Logging
 # Every message goes to the console (the terminal, or the server's log collector) as one

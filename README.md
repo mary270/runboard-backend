@@ -41,6 +41,7 @@ The React version of RunBoard keeps everything in the browser's localStorage. Th
 | SQLite | A single-file database that ships with Python, so there is nothing to install. Django's ORM means switching to PostgreSQL later only changes the settings |
 | python-dotenv | Loads settings such as the secret key from a local `.env` file, so secrets stay out of the code |
 | scikit-learn | Trains small neural networks on real datasets, so every run in the database is a real result |
+| Django REST Framework | The API the React frontend uses: serializers, viewsets, permissions, pagination, and throttling, plus a browsable API to try it in the browser |
 | Celery | Runs the training jobs in a separate worker process, so the web page never waits for them |
 | Redis | The broker: the queue where Celery's task messages wait for a worker |
 | Ruff | Linter and formatter, with Django-specific rules turned on |
@@ -158,6 +159,15 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   signals.py           Keeps each project's run count and best accuracy up to date
   validators.py        Field validators for runs
   tests.py             The tracker's tests
+api/           App for the REST API the React frontend uses (/api/v1/), with Django REST Framework
+  serializers.py       Runs, projects, models, and datasets to JSON and back, with the model's rules
+  views.py             The viewsets: what each address lists, shows, adds, changes, or deletes
+  permissions.py       The roles applied to the API (RolePermissions, OwnerCanChange)
+  authentication.py    API keys for scripts, the session cookie for the browser
+  throttling.py        The API's rate limit, from RATE_LIMITS
+  pagination.py        ?page= and ?page_size=
+  urls.py              The router that builds the /api/v1/ addresses
+  tests.py             The API's tests
 templates/     Project-wide templates: base layout, navigation, the 400, 403, 404, 429, and 500 pages, and the
                form field partial
 static/        Project-wide static files (favicon), and vendor/ for third-party files
@@ -361,6 +371,7 @@ Each topic also has its own section below, under "Django concepts used", with th
 | `/accounts/api-keys/new/` | `ApiKeyCreateView` (`FormView`) | Create an API key and see it once. Needs login |
 | `/accounts/api-keys/<id>/revoke/` | `ApiKeyRevokeView` (`View`) | Revoke one of your keys (POST only). Needs login |
 | `/api/runs/` | `runs_api` (function view) | GET your runs as JSON, POST a new run. Needs an API key, not a login |
+| `/api/v1/` | Django REST Framework router | The REST API for the React frontend. See "The REST API" below |
 | `/projects/<id>/train/` | `TrainingJobCreateView` (`CreateView`) | Choose a network and start training it in the background. Needs login |
 | `/jobs/<id>/` | `TrainingJobDetailView` (`DetailView`) | A training job's progress and result. Refreshes itself until it is done. Needs login |
 | `/admin/` | Django admin | Admin site |
@@ -680,6 +691,27 @@ The pages also show each run's tags now, which would have added another query pe
 
 `train_runs` uses `update_or_create()` for the datasets: their facts (number of samples, the task) come from the code and the real data, so running the command puts them back if they were changed. It uses `get_or_create()` for projects, models, and tags, which belong to the user or are shared, so it never changes an existing one. At first, the command had its own `find_or_create()` written with `filter().first()`. Both built-in methods also return `created`, `True` or `False`.
 
+### The REST API
+
+`/api/v1/` is the API the React frontend uses, built with **Django REST Framework** (DRF) in its own app, `api`. The scripts' `/api/runs/` stays as it is.
+
+| Address | Methods | Who |
+|---|---|---|
+| `/api/v1/runs/` | GET (list), POST (add) | GET: anyone logged in sees what their role lets them see (`visible_to()`). POST: needs `add_run`, and only into your own projects |
+| `/api/v1/runs/<id>/` | GET, PATCH, PUT, DELETE | Changing or deleting needs `change_run` or `delete_run`, and only the owner of the run's project may do it |
+| `/api/v1/projects/` | GET | Your projects, or everyone's for a Reviewer or Admin |
+| `/api/v1/models/`, `/api/v1/datasets/<slug>/` | GET | Anyone logged in |
+
+The runs list takes `?project=<id>`, `?dataset=<slug>`, `?optimizer=adam`, and `?top=true`, and comes in pages: `?page=2&page_size=100` (at most 200). Every page has `count`, the total, so a client knows when it has seen everything. Open `/api/v1/` in the browser while logged in to try it: DRF's **browsable API** shows each address as a page with a form.
+
+How DRF fits together:
+
+- A **serializer** (`api/serializers.py`) is for JSON what a `ModelForm` is for HTML forms. `RunSerializer` turns a run into JSON, with extra read-only values for a table (the project's name, the owner, `can_edit`), and checks the JSON a client sends. DRF does not call the model's `clean()`, so `validate()` runs `full_clean()` on a copy of the run. The API follows exactly the same rules as the forms, and a broken rule comes back as a **400** with a message per field, never a 500.
+- A **viewset** (`api/views.py`) is one class for list, retrieve, create, update, and delete. `get_queryset()` starts from `Run.objects.visible_to(user).with_related()`, so a run you can't see is a 404, and a page of runs costs 3 queries however many runs it has (a test checks this).
+- **Permissions** (`api/permissions.py`): `RolePermissions` is DRF's `DjangoModelPermissions` with reading added, so the roles decide every method: `view_run` to read, `add_run` to POST, and so on. `OwnerCanChange` lets only the owner of a run change or delete it, so a Reviewer reads everything and changes nothing, and an Admin changes other people's runs only in the admin site.
+- **Authentication** (`api/authentication.py`): a script's API key first (checked once, by the middleware), then the session cookie. A write with the session cookie needs the CSRF token, because a browser sends the cookie on its own. A request without a login gets a **401**, which tells the frontend to show the login page.
+- A **router** (`api/urls.py`) builds the addresses from the viewsets.
+
 ### Background training with Celery
 
 Training a network takes from a second to minutes. If the web request did the training, the page would hang until it finished, and a slow job could hit the server's time limit. So the request only **asks** for the training, and a separate process does it:
@@ -797,6 +829,7 @@ The features above work when everything goes right. This part is about when it d
 | `login_failures` | username, any address, **failed** logins only | 50 in an hour | Guessing one account's password from many addresses. Much looser, and a correct password never counts |
 | `signup` | address | 5 accounts an hour | Creating accounts in a loop |
 | `api` | API key | 120 requests a minute | A broken script flooding the API |
+| `api_v1` | API key, else user, else address | 300 requests a minute | Flooding the REST API (`api/throttling.py`, a DRF throttle that reads the same settings and cache) |
 
 Only POSTs count for the login and sign-up pages: looking at the form is free. The limit is checked before the password, so a correct password doesn't get through once the limit is reached. The numbers are in `RATE_LIMITS` in the settings. **Behind a proxy**, every request seems to come from the proxy, so a limit per address would be one shared limit for the whole site, and anyone could lock everyone out. Set `DJANGO_NUM_PROXIES` to the number of proxies in front of the site: each one adds the address it got the request from to `X-Forwarded-For`, and `client_ip()` takes the real client from the entries those trusted proxies wrote, never from the part the client could fake. The cache is `LocMemCache`, which is enough for one server process; several processes would share one count in Redis. The tests switch the limits off (`TESTING` in the settings), and the rate limit tests switch them back on with `override_settings`.
 
@@ -845,7 +878,7 @@ CI runs `python manage.py check --deploy --fail-level WARNING` with production s
 python manage.py test
 ```
 
-The tests are in `accounts/tests.py`, `accounts/test_roles.py`, `tracker/tests.py`, `tracker/test_robustness.py`, and `tracker/test_end_to_end.py`, and `python manage.py test` prints how many ran. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
+The tests are in `accounts/tests.py`, `accounts/test_roles.py`, `tracker/tests.py`, `tracker/test_robustness.py`, `tracker/test_end_to_end.py`, and `api/tests.py`, and `python manage.py test` prints how many ran. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
 
 What they cover, besides each page and form:
 

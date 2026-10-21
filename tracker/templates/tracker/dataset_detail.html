@@ -1,0 +1,36 @@
+{% extends 'base.html' %}
+{% load humanize %}
+
+{% block title %}{{ dataset.name }} | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <a href="{% url 'tracker:dataset_list' %}" class="text-sm text-indigo-600 hover:underline dark:text-indigo-400">
+    ← All datasets
+  </a>
+
+  <h1 class="mt-3 text-xl font-semibold sm:text-2xl">{{ dataset.name }}</h1>
+  <p class="mt-2 max-w-prose text-slate-600 dark:text-slate-400">{{ dataset.task }}</p>
+
+  <dl class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
+    <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+      <dt class="text-xs text-slate-500 dark:text-slate-400">Samples</dt>
+      <dd class="mt-1 text-lg font-semibold">{{ dataset.samples|intcomma }}</dd>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+      <dt class="text-xs text-slate-500 dark:text-slate-400">Features</dt>
+      <dd class="mt-1 text-lg font-semibold">{{ dataset.features }}</dd>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+      <dt class="text-xs text-slate-500 dark:text-slate-400">Classes</dt>
+      <dd class="mt-1 text-lg font-semibold">{{ dataset.classes }}</dd>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+      <dt class="text-xs text-slate-500 dark:text-slate-400">Task</dt>
+      <dd class="mt-1 text-lg font-semibold">
+        {% if dataset.classes == 2 %}Binary{% else %}Multi-class{% endif %}
+      </dd>
+    </div>
+  </dl>
+
+  <p class="mt-6 text-sm text-slate-500 dark:text-slate-400">Source: {{ dataset.source }}</p>
+{% endblock %}

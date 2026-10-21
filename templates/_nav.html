@@ -1,0 +1,15 @@
+{# The request is available in every template through a context processor. #}
+{# resolver_match.url_name is the name of the URL that matched, e.g. "dataset_list". #}
+{% with current=request.resolver_match.url_name %}
+<nav aria-label="Main" class="flex gap-1 text-sm">
+  <a href="{% url 'tracker:home' %}"
+     {% if current == 'home' %}aria-current="page"{% endif %}
+     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">Home</a>
+  <a href="{% url 'tracker:dataset_list' %}"
+     {% if current == 'dataset_list' or current == 'dataset_detail' %}aria-current="page"{% endif %}
+     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">Datasets</a>
+  <a href="{% url 'tracker:about' %}"
+     {% if current == 'about' %}aria-current="page"{% endif %}
+     class="rounded-lg px-3 py-1.5 hover:bg-slate-100 aria-[current=page]:bg-indigo-600 aria-[current=page]:text-white dark:hover:bg-slate-800">About</a>
+</nav>
+{% endwith %}

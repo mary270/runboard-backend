@@ -1,0 +1,40 @@
+{% extends 'base.html' %}
+{% load runboard %}
+
+{% block title %}{{ left.name }} vs {{ right.name }} | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <a href="{{ left.get_absolute_url }}" class="text-sm text-indigo-600 hover:underline dark:text-indigo-400">← Back to {{ left.name }}</a>
+
+  <h1 class="mt-3 text-xl font-semibold sm:text-2xl">Compare runs</h1>
+  <p class="mt-2 text-slate-600 dark:text-slate-400">
+    Both trained on
+    <a href="{{ left.project.dataset.get_absolute_url }}" class="text-indigo-600 hover:underline dark:text-indigo-400">{{ left.project.dataset.name }}</a>.
+    The better accuracy and loss are highlighted.
+  </p>
+
+  <div class="mt-6 overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <table class="w-full text-left text-sm">
+      <thead class="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <tr>
+          <th scope="col" class="px-4 py-2 font-medium"></th>
+          <th scope="col" class="px-4 py-2 font-medium"><a href="{{ left.get_absolute_url }}" class="text-sm text-slate-900 hover:underline dark:text-slate-100">{{ left.name }}</a></th>
+          <th scope="col" class="px-4 py-2 font-medium"><a href="{{ right.get_absolute_url }}" class="text-sm text-slate-900 hover:underline dark:text-slate-100">{{ right.name }}</a></th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+        {% for row in rows %}
+          <tr>
+            <th scope="row" class="px-4 py-2 font-medium text-slate-500 dark:text-slate-400">{{ row.label }}</th>
+            <td class="px-4 py-2 tabular-nums {% if row.better == 'left' %}bg-emerald-50 font-semibold text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300{% endif %}"{% if row.better == 'left' %} data-better{% endif %}>
+              {% if row.label == 'Accuracy' %}{{ row.left|percent }}{% elif row.left is None %}—{% else %}{{ row.left }}{% endif %}
+            </td>
+            <td class="px-4 py-2 tabular-nums {% if row.better == 'right' %}bg-emerald-50 font-semibold text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300{% endif %}"{% if row.better == 'right' %} data-better{% endif %}>
+              {% if row.label == 'Accuracy' %}{{ row.right|percent }}{% elif row.right is None %}—{% else %}{{ row.right }}{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

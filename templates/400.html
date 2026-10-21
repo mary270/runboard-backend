@@ -1,0 +1,17 @@
+{% extends 'base.html' %}
+
+{% block title %}Bad request | {{ block.super }}{% endblock %}
+
+{% block content %}
+  {# Django shows this page when a view raises BadRequest or SuspiciousOperation (DEBUG off). #}
+  <div class="rounded-xl border border-dashed border-slate-300 px-6 py-12 text-center dark:border-slate-700">
+    <h1 class="text-2xl font-semibold">Bad request</h1>
+    <p class="mt-2 text-slate-600 dark:text-slate-400">
+      The address of this page is not valid. Please check it and try again.
+    </p>
+    <a href="{% url 'tracker:home' %}"
+       class="mt-4 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">
+      Back to home
+    </a>
+  </div>
+{% endblock %}

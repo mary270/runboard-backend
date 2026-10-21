@@ -13,15 +13,20 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.models import AnonymousUser
+from django.contrib.messages import get_messages
+from django.contrib.messages.storage.fallback import FallbackStorage
 from django.contrib.staticfiles import finders
-from django.core.exceptions import ValidationError
+from django.core.exceptions import BadRequest, ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models import ProtectedError
 from django.db.models.signals import post_delete, post_save, pre_save
+from django.http import HttpResponse
 from django.template import Context, Template, TemplateSyntaxError
+from django.template.loader import render_to_string
+from django.template.response import TemplateResponse
 from django.test import (
     Client,
     RequestFactory,
@@ -34,7 +39,10 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
 from django.utils import timezone
 
-from . import signals, views
+from . import decorators, signals, views
+from .comparison import compare_runs
+from .decorators import redirect_on, server_timing
+from .exceptions import IncompatibleRunsError, InvalidComparisonRequest, RunBoardError
 from .forms import ProjectForm, RunFilterForm, RunForm
 from .management.commands import train_runs
 from .managers import ProjectQuerySet, RunManager, RunQuerySet, TopRunManager
@@ -2883,3 +2891,298 @@ class TemplateTagPageTests(LoggedInTestCase):
 
         self.assertContains(response, '—')
         self.assertNotContains(response, 'None%')
+
+
+class CustomExceptionTests(SimpleTestCase):
+    def test_the_exceptions_form_a_family(self):
+        self.assertTrue(issubclass(RunBoardError, Exception))
+        self.assertTrue(issubclass(IncompatibleRunsError, RunBoardError))
+        # A broken address is Django's BadRequest, not one of RunBoard's own errors, so
+        # Django answers it with a 400 and @redirect_on(RunBoardError) would not catch it.
+        self.assertTrue(issubclass(InvalidComparisonRequest, BadRequest))
+        self.assertFalse(issubclass(InvalidComparisonRequest, RunBoardError))
+
+    def test_a_default_message_is_used_when_none_is_given(self):
+        self.assertEqual(str(RunBoardError()), 'Something went wrong.')
+        self.assertEqual(str(IncompatibleRunsError()), 'These runs cannot be compared.')
+        self.assertEqual(str(IncompatibleRunsError('Not these two.')), 'Not these two.')
+
+    def test_an_exception_can_carry_extra_details(self):
+        error = IncompatibleRunsError('No.', left='a', right='b')
+
+        self.assertEqual((error.left, error.right), ('a', 'b'))
+
+    def test_catching_the_base_class_catches_its_subclasses(self):
+        with self.assertRaises(RunBoardError):
+            raise IncompatibleRunsError()
+
+
+class CompareRunsFunctionTests(TestCase):
+    def setUp(self):
+        self.project = make_project()
+        self.better = make_run(self.project, name='better', accuracy=97.0, loss=0.02)
+        self.worse = make_run(self.project, name='worse', accuracy=93.0, loss=0.08)
+
+    def rows(self, left, right):
+        return {row.label: row for row in compare_runs(left, right)}
+
+    def test_the_better_accuracy_and_loss_are_marked(self):
+        rows = self.rows(self.better, self.worse)
+
+        self.assertEqual(rows['Accuracy'].better, 'left')
+        self.assertEqual(rows['Loss'].better, 'left')
+        self.assertEqual(self.rows(self.worse, self.better)['Accuracy'].better, 'right')
+
+    def test_settings_are_shown_but_not_judged(self):
+        rows = self.rows(self.better, self.worse)
+
+        self.assertEqual((rows['Epochs'].left, rows['Epochs'].right), (30, 30))
+        self.assertIsNone(rows['Epochs'].better)
+        self.assertIsNone(rows['Learning rate'].better)
+
+    def test_a_tie_or_a_missing_loss_marks_nothing(self):
+        self.worse.accuracy = 97.0
+        self.worse.loss = None
+        self.worse.save()
+
+        rows = self.rows(self.better, self.worse)
+
+        self.assertIsNone(rows['Accuracy'].better)
+        self.assertIsNone(rows['Loss'].better)
+
+    def test_the_same_run_twice_raises(self):
+        with self.assertRaisesMessage(IncompatibleRunsError, 'Choose two different runs'):
+            compare_runs(self.better, self.better)
+
+    def test_runs_on_different_datasets_raise_with_the_details(self):
+        cancer = make_dataset(slug='breast-cancer', name='Breast cancer', samples=569)
+        other = make_run(
+            make_project(owner=self.project.owner, dataset=cancer, name='Cancer'), name='c'
+        )
+
+        with self.assertRaises(IncompatibleRunsError) as caught:
+            compare_runs(self.better, other)
+
+        self.assertIn('Handwritten digits', str(caught.exception))
+        self.assertIn('Breast cancer', str(caught.exception))
+        self.assertEqual(caught.exception.left, self.better)
+        self.assertEqual(caught.exception.right, other)
+
+
+def with_messages(request):
+    """Give a RequestFactory request what messages.error() needs."""
+    request.session = {}
+    request._messages = FallbackStorage(request)
+    return request
+
+
+class ServerTimingDecoratorTests(TestCase):
+    def test_it_adds_the_header_and_keeps_the_response(self):
+        @server_timing
+        def view(request):
+            return HttpResponse('hello')
+
+        response = view(RequestFactory().get('/'))
+
+        self.assertEqual(response.content, b'hello')
+        self.assertRegex(response['Server-Timing'], r'^view;dur=\d+\.\d$')
+
+    def test_a_template_response_is_timed_after_it_is_rendered(self):
+        @server_timing
+        def view(request):
+            return TemplateResponse(request, 'tracker/about.html')
+
+        response = view(RequestFactory().get('/'))
+
+        self.assertFalse(response.is_rendered)
+        self.assertNotIn('Server-Timing', response)
+        response.render()
+        self.assertRegex(response['Server-Timing'], r'^view;dur=\d+\.\d$')
+
+    def test_the_time_includes_rendering_the_template(self):
+        # A fake clock: 0 s when the view starts, 1 s when it returns, 3 s after rendering.
+        clock = [0.0]
+
+        @server_timing
+        def view(request):
+            response = TemplateResponse(request, 'tracker/about.html')
+            # Registered before the decorator's own callback, so it runs first.
+            response.add_post_render_callback(lambda rendered: clock.__setitem__(0, 3.0))
+            clock[0] = 1.0
+            return response
+
+        with patch.object(decorators.time, 'perf_counter', side_effect=lambda: clock[0]):
+            response = view(RequestFactory().get('/')).render()
+
+        self.assertEqual(response['Server-Timing'], 'view;dur=3000.0')
+
+    def test_the_run_list_header_is_sent_after_rendering(self):
+        user = User.objects.create_user(username='timing-user', password='a-strong-passphrase')
+        self.client.force_login(user)
+
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertTrue(response.is_rendered)
+        self.assertRegex(response['Server-Timing'], r'^view;dur=\d+\.\d$')
+
+    def test_wraps_keeps_the_views_name_and_docstring(self):
+        @server_timing
+        def my_view(request):
+            """My docstring."""
+
+        self.assertEqual(my_view.__name__, 'my_view')
+        self.assertEqual(my_view.__doc__, 'My docstring.')
+
+
+class RedirectOnDecoratorTests(SimpleTestCase):
+    def view_raising(self, error):
+        @redirect_on(IncompatibleRunsError, to='tracker:run_list')
+        def view(request):
+            if error:
+                raise error
+            return HttpResponse('fine')
+
+        return view
+
+    def test_without_an_error_the_view_answers_as_usual(self):
+        response = self.view_raising(None)(RequestFactory().get('/'))
+
+        self.assertEqual(response.content, b'fine')
+
+    def test_a_listed_error_becomes_a_message_and_a_redirect(self):
+        request = with_messages(RequestFactory().get('/'))
+
+        response = self.view_raising(IncompatibleRunsError('Nope.'))(request)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, reverse('tracker:run_list'))
+        self.assertEqual([str(m) for m in get_messages(request)], ['Nope.'])
+
+    def test_it_goes_back_to_the_previous_page_on_this_site(self):
+        request = with_messages(RequestFactory().get('/', HTTP_REFERER='http://testserver/runs/5/'))
+
+        response = self.view_raising(IncompatibleRunsError())(request)
+
+        self.assertEqual(response.url, 'http://testserver/runs/5/')
+
+    def test_a_previous_page_on_another_site_is_ignored(self):
+        request = with_messages(RequestFactory().get('/', HTTP_REFERER='https://evil.example/'))
+
+        response = self.view_raising(IncompatibleRunsError())(request)
+
+        self.assertEqual(response.url, reverse('tracker:run_list'))
+
+    def test_other_errors_are_not_caught(self):
+        with self.assertRaises(ZeroDivisionError):
+            self.view_raising(ZeroDivisionError())(RequestFactory().get('/'))
+
+
+class RunCompareViewTests(LoggedInTestCase):
+    def setUp(self):
+        super().setUp()
+        self.project = make_project(owner=self.owner)
+        self.left = make_run(self.project, name='left-run', accuracy=97.0, loss=0.02)
+        self.right = make_run(self.project, name='right-run', accuracy=93.0, loss=0.08)
+        cancer = make_dataset(slug='breast-cancer', name='Breast cancer', samples=569)
+        self.cancer_run = make_run(
+            make_project(owner=self.owner, dataset=cancer, name='Cancer'), name='cancer-run'
+        )
+        stranger = User.objects.create_user(username='stranger')
+        self.strangers_run = make_run(
+            make_project(owner=stranger, dataset=self.project.dataset), name='their-run'
+        )
+
+    def compare(self, a, b, **extra):
+        return self.client.get(reverse('tracker:run_compare'), {'a': a, 'b': b}, **extra)
+
+    def test_two_runs_are_shown_side_by_side(self):
+        response = self.compare(self.left.pk, self.right.pk)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'tracker/run_compare.html')
+        self.assertContains(response, 'left-run')
+        self.assertContains(response, 'right-run')
+        self.assertContains(response, '97.0%')
+        self.assertContains(response, 'data-better', count=2)
+
+    def test_the_response_has_the_server_timing_header(self):
+        self.assertIn('Server-Timing', self.compare(self.left.pk, self.right.pk))
+
+    def test_a_broken_address_is_a_400(self):
+        for params in [{'a': 'abc', 'b': self.right.pk}, {'a': self.left.pk}, {}]:
+            with self.subTest(params=params):
+                response = self.client.get(reverse('tracker:run_compare'), params)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertTemplateUsed(response, '400.html')
+
+    def test_someone_elses_run_or_a_missing_one_is_a_404(self):
+        self.assertEqual(self.compare(self.left.pk, self.strangers_run.pk).status_code, 404)
+        self.assertEqual(self.compare(self.left.pk, 99999).status_code, 404)
+
+    def test_runs_on_different_datasets_go_back_with_a_message(self):
+        detail = reverse('tracker:run_detail', args=[self.left.pk])
+
+        response = self.compare(
+            self.left.pk, self.cancer_run.pk, HTTP_REFERER=f'http://testserver{detail}'
+        )
+
+        self.assertRedirects(response, f'http://testserver{detail}', fetch_redirect_response=False)
+        page = self.client.get(detail)
+        self.assertContains(page, 'Only runs on the same dataset can be compared.')
+
+    def test_the_same_run_twice_goes_to_the_run_list_without_a_previous_page(self):
+        response = self.compare(self.left.pk, self.left.pk, follow=True)
+
+        self.assertRedirects(response, reverse('tracker:run_list'))
+        self.assertContains(response, 'Choose two different runs to compare.')
+
+    def test_only_get_is_allowed(self):
+        response = self.client.post(reverse('tracker:run_compare'))
+
+        self.assertEqual(response.status_code, 405)
+
+    def test_login_is_checked_before_the_method(self):
+        # login_required is the outermost decorator, so it answers first.
+        self.client.logout()
+
+        response = self.client.post(reverse('tracker:run_compare'))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('accounts:login'), response.url)
+
+    def test_the_view_keeps_its_name_through_the_decorators(self):
+        self.assertEqual(views.run_compare.__name__, 'run_compare')
+
+
+class RunCompareFormTests(LoggedInTestCase):
+    def test_the_run_page_offers_the_users_other_runs(self):
+        project = make_project(owner=self.owner)
+        run = make_run(project, name='this-run')
+        make_run(project, name='other-run')
+        stranger = User.objects.create_user(username='stranger')
+        make_run(make_project(owner=stranger, dataset=project.dataset), name='their-run')
+
+        response = self.client.get(reverse('tracker:run_detail', args=[run.pk]))
+
+        self.assertEqual([r.name for r in response.context['compare_choices']], ['other-run'])
+        self.assertContains(response, f'action="{reverse("tracker:run_compare")}"')
+        self.assertContains(response, f'name="a" value="{run.pk}"')
+        self.assertNotContains(response, 'their-run')
+
+    def test_a_single_run_has_nothing_to_compare_with(self):
+        run = make_run(make_project(owner=self.owner), name='alone')
+
+        response = self.client.get(reverse('tracker:run_detail', args=[run.pk]))
+
+        self.assertContains(response, 'You have no other runs to compare with.')
+
+
+class ErrorPageTests(LoggedInTestCase):
+    def test_the_run_list_is_timed_through_method_decorator(self):
+        self.assertIn('Server-Timing', self.client.get(reverse('tracker:run_list')))
+
+    def test_the_500_page_renders_with_no_context_at_all(self):
+        html = render_to_string('500.html')
+
+        self.assertIn('Something went wrong', html)

@@ -8,10 +8,16 @@ A middleware class gets the next layer (`get_response`) once, when the server st
 and is then called once per request.
 """
 
+import logging
+
 from django.http import JsonResponse
 from django.utils import timezone
 
+from config.ratelimit import client_ip
+
 from .models import ApiKey
+
+logger = logging.getLogger(__name__)
 
 # The only addresses where an API key logs a request in.
 API_PREFIX = '/api/'
@@ -51,6 +57,12 @@ class ApiKeyAuthenticationMiddleware:
         if request.path_info.startswith(API_PREFIX) and scheme.lower() == 'bearer':
             api_key = ApiKey.find_active(raw_key.strip())
             if api_key is None:
+                # Only the start of the key is logged. A log must never hold a usable key.
+                logger.warning(
+                    'Refused an API key starting %r from %s.',
+                    raw_key.strip()[:10],
+                    client_ip(request),
+                )
                 return unauthorized('The API key is not valid, or it has been revoked.')
             # update() on a filter writes one column without loading or saving the row.
             ApiKey.objects.filter(pk=api_key.pk).update(last_used_at=timezone.now())

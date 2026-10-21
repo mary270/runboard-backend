@@ -550,13 +550,26 @@ class BaseLayoutTests(TestCase):
         self.assertIsNotNone(finders.find('favicon.svg'))
 
 
-class HealthViewTests(SimpleTestCase):
+class HealthViewTests(TestCase):
+    # A TestCase, not a SimpleTestCase: the health check asks the database a question.
     def test_health_returns_json(self):
         response = self.client.get(reverse('tracker:health'))
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['Content-Type'], 'application/json')
-        self.assertEqual(response.json(), {'status': 'ok'})
+        self.assertEqual(response.json(), {'status': 'ok', 'database': 'ok'})
+
+    def test_an_unreachable_database_is_a_503(self):
+        from django.db import OperationalError
+
+        with (
+            patch.object(views.connection, 'cursor', side_effect=OperationalError('down')),
+            self.assertLogs('tracker.views', level='ERROR'),
+        ):
+            response = self.client.get(reverse('tracker:health'))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['database'], 'unreachable')
 
     def test_head_requests_are_allowed(self):
         self.assertEqual(self.client.head(reverse('tracker:health')).status_code, 200)

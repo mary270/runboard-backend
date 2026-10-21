@@ -45,5 +45,13 @@ jobs:
       - name: Check for missing migrations
         run: python manage.py makemigrations --check --dry-run
 
+      - name: Deployment check
+        # The settings a public site would use. Any warning fails the build.
+        env:
+          DJANGO_DEBUG: 'false'
+          DJANGO_SECRET_KEY: ci-only-not-a-real-secret-0123456789-abcdefghijklmnopqrstuvwxyz
+          DJANGO_ALLOWED_HOSTS: runboard.example.com
+        run: python manage.py check --deploy --fail-level WARNING
+
       - name: Test
         run: python manage.py test

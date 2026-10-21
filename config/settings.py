@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 
 from celery.schedules import crontab
@@ -25,6 +26,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
 
 
+def env(name, default):
+    """A setting from the environment. An empty value counts as not set, so a blank line
+    in a deployment's configuration falls back to the default instead of breaking it."""
+    return os.environ.get(name, '').strip() or default
+
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
@@ -34,23 +41,34 @@ load_dotenv(BASE_DIR / '.env')
 # started without its settings is safe: no debug pages, and no public secret key.
 DEBUG = os.environ.get('DJANGO_DEBUG', 'false').lower() == 'true'
 
+# True while `python manage.py test` runs. Used below to keep the test output quiet and to
+# switch the rate limits off (the tests for them switch them back on).
+TESTING = sys.argv[1:2] == ['test']
+
 # SECURITY WARNING: keep the secret key used in production secret!
 # The key signs session cookies, password reset links, and CSRF tokens, so anyone who
 # knows it can forge them. The fallback below is public (it is in this repository), so it
-# is only allowed in development. Without DEBUG the site refuses to start without a key,
-# instead of running with one everybody knows.
+# is only allowed in development. Without DEBUG the site is treated as public, and it
+# refuses to start without a key, or with one that is published or too short.
 SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
-if not SECRET_KEY:
-    if not DEBUG:
+INSECURE_SECRET_KEYS = {'django-insecure-local-development-only', 'change-me'}
+MAKE_A_KEY = 'One way to make one: python -c "import secrets; print(secrets.token_urlsafe(50))"'
+if not DEBUG:
+    if not SECRET_KEY:
         raise ImproperlyConfigured(
-            'Set DJANGO_SECRET_KEY when DJANGO_DEBUG is false. One way to make one: '
-            'python -c "import secrets; print(secrets.token_urlsafe(50))"'
+            f'Set DJANGO_SECRET_KEY when DJANGO_DEBUG is false. {MAKE_A_KEY}'
         )
+    if SECRET_KEY in INSECURE_SECRET_KEYS or len(SECRET_KEY) < 50:
+        raise ImproperlyConfigured(
+            'Set DJANGO_SECRET_KEY to a long random value (at least 50 characters) when '
+            f'DJANGO_DEBUG is false. {MAKE_A_KEY}'
+        )
+elif not SECRET_KEY:
     SECRET_KEY = 'django-insecure-local-development-only'
 
 ALLOWED_HOSTS = [
     host.strip()
-    for host in os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+    for host in env('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
     if host.strip()
 ]
 
@@ -180,9 +198,107 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
+# In development emails are printed in the terminal. Without DEBUG they are really sent,
+# over SMTP (the host and the login come from the server's settings).
 MAILERS = {
     'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+        'BACKEND': (
+            'django.core.mail.backends.console.EmailBackend'
+            if DEBUG
+            else 'django.core.mail.backends.smtp.EmailBackend'
+        ),
+    },
+}
+
+
+# Security for a public site
+# Only when DEBUG is off: on a laptop the site runs over plain http.
+# `python manage.py check --deploy` lists anything still missing.
+# https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
+
+if not DEBUG:
+    # Send http to https, and only send the session and CSRF cookies over https.
+    SECURE_SSL_REDIRECT = env('DJANGO_SECURE_SSL_REDIRECT', 'true').lower() == 'true'
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    # HSTS tells browsers to use https only, for this many seconds. Start small: a browser
+    # that has seen it refuses http until it runs out.
+    SECURE_HSTS_SECONDS = int(env('DJANGO_HSTS_SECONDS', '3600'))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    # Behind a proxy or load balancer that ends TLS, every request reaches Django as plain
+    # http, so the redirect above would send it to https for ever. The proxy says what the
+    # visitor used in X-Forwarded-Proto. Trust it only when there really is such a proxy:
+    # otherwise anyone could send the header.
+    if env('DJANGO_BEHIND_TLS_PROXY', 'false').lower() == 'true':
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    # Load balancers usually check /health/ over plain http. They need its 200 or 503, not
+    # a redirect. (The pattern is matched without the leading slash.)
+    SECURE_REDIRECT_EXEMPT = [r'^health/$']
+    SECURE_HSTS_PRELOAD = env('DJANGO_HSTS_PRELOAD', 'false').lower() == 'true'
+    # Joining the browsers' preload list is hard to undo, so it is a decision for later.
+    # Until then, the warning about it is silenced on purpose.
+    if not SECURE_HSTS_PRELOAD:
+        SILENCED_SYSTEM_CHECKS = ['security.W021']
+
+
+# Cache
+# The rate limits count requests here. LocMemCache keeps the counts in each process's
+# memory, which is enough for one server process. With several, use Redis so they share
+# one count: {'BACKEND': 'django.core.cache.backends.redis.RedisCache', 'LOCATION': ...}
+# https://docs.djangoproject.com/en/6.1/topics/cache/
+
+CACHES = {
+    'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'},
+    'ratelimit': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'ratelimit',
+    },
+}
+
+# How many proxies or load balancers in front of the site add to X-Forwarded-For. 0: none,
+# and the header is ignored. The rate limits count the real client behind them.
+NUM_PROXIES = int(env('DJANGO_NUM_PROXIES', '0'))
+
+# (requests, seconds) per client. See config/ratelimit.py.
+RATE_LIMITS = {
+    'login': (10, 300),  # login attempts per address, per 5 minutes
+    'login_user': (10, 900),  # login attempts per username from one address, per 15 minutes
+    'login_failures': (50, 3600),  # failed logins per account from any address, per hour
+    'signup': (5, 3600),  # new accounts per address, per hour
+    'api': (120, 60),  # API requests per key, per minute
+}
+if TESTING:
+    RATE_LIMITS = {}
+
+
+# Logging
+# Every message goes to the console (the terminal, or the server's log collector) as one
+# line: time, level, where it came from, and the message. LOG_LEVEL=DEBUG shows more,
+# WARNING less.
+# https://docs.djangoproject.com/en/6.1/topics/logging/
+
+LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
+LOGGING = {
+    'version': 1,
+    # Keep Django's own loggers (django.request logs every 4xx and 5xx answer).
+    'disable_existing_loggers': False,
+    'formatters': {
+        'line': {
+            'format': '{asctime} {levelname:<7} {name}: {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            # During the tests the messages are dropped. Tests that check a message use
+            # assertLogs(), which listens to the logger itself.
+            'class': 'logging.NullHandler' if TESTING else 'logging.StreamHandler',
+            'formatter': 'line',
+        },
+    },
+    'loggers': {
+        name: {'handlers': ['console'], 'level': LOG_LEVEL, 'propagate': False}
+        for name in ('accounts', 'tracker', 'config')
     },
 }
 
@@ -218,10 +334,20 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TIMEZONE = TIME_ZONE
 
+# The longest a training job may take, in seconds. Past it the job fails with a reason,
+# instead of keeping a worker busy for ever.
+TRAINING_TIME_LIMIT = int(os.environ.get('TRAINING_TIME_LIMIT', '600'))
+# A job still queued after this long is failed by fail_stuck_jobs: no worker took it.
+TRAINING_QUEUE_TIMEOUT = int(os.environ.get('TRAINING_QUEUE_TIMEOUT', '3600'))
+
 # Celery beat sends tasks on a schedule. Run it with: celery -A config beat
 CELERY_BEAT_SCHEDULE = {
     'refresh-project-summaries-every-night': {
         'task': 'tracker.tasks.refresh_all_summaries',
         'schedule': crontab(hour=3, minute=0),
+    },
+    'fail-stuck-training-jobs': {
+        'task': 'tracker.tasks.fail_stuck_jobs',
+        'schedule': crontab(minute='*/10'),
     },
 }

@@ -154,6 +154,14 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `?next=` and safe redirects | `accounts/templates/accounts/login.html`, `LoginViewTests` |
 | Authorization: each user only reaches their own rows (404, not 403) | `OwnProjectsMixin`, `OwnRunsMixin` in `tracker/views.py`, `PrivacyTests` |
 | A form partial and a mixin shared by two apps | `templates/_form_field.html`, `config/forms.py` |
+| Extending a custom user model with fields, and overriding a built-in method (`get_short_name()`) | `accounts/models.py` |
+| Extending `UserAdmin` with extra fieldsets | `accounts/admin.py` |
+| Abstract base class (`TimeStampedModel`, `auto_now_add`, `auto_now`) | `tracker/models.py` |
+| Proxy model (`TopRun`) and its own admin section | `tracker/models.py`, `tracker/admin.py` |
+| Multi-table inheritance (`ImageDataset(Dataset)`) and the reverse one-to-one link | `tracker/models.py` |
+| A data migration with `RunPython` | `tracker/migrations/0003_digits_is_an_image_dataset.py` |
+| Testing a migration with `MigrationExecutor` | `DigitsMigrationTests` in `tracker/tests.py` |
+| `readonly_fields` for values Django sets itself | `tracker/admin.py` |
 
 ### Pages so far
 
@@ -176,11 +184,13 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/accounts/login/` | `LoginView` | Log in |
 | `/accounts/logout/` | `LogoutView` | Log out (POST only) |
 | `/accounts/signup/` | `SignUpView` (`CreateView`) | Create an account |
+| `/accounts/profile/` | `ProfileView` (`DetailView`) | Your profile, with your project and run counts. Needs login |
+| `/accounts/profile/edit/` | `ProfileUpdateView` (`UpdateView`) | Edit your display name, institution, and bio. Needs login |
 | `/admin/` | Django admin | Admin site |
 
 ### Why the custom user model is in the first PR
 
-Django recommends setting up a custom user model at the very start of a project, even if the built-in one is enough. Almost every other table ends up pointing at the user table, so swapping it after the first migration is very hard. My `User` extends `AbstractUser` and adds nothing yet, so it behaves exactly like Django's default. It is there so I can add fields later without a painful migration.
+Django recommends setting up a custom user model at the very start of a project, even if the built-in one is enough. Almost every other table ends up pointing at the user table, so swapping it after the first migration is very hard. My `User` extends `AbstractUser`. At first it added nothing, so it behaved exactly like Django's default, which is what made it safe to add fields later (see "Advanced models" below).
 
 ### How the templates fit together
 
@@ -276,6 +286,24 @@ The mixins are listed after `LoginRequiredMixin`, so a visitor is sent to log in
 
 Things I left out: extra fields on the user (the next PR), changing or resetting a password, and email verification. Anyone who can reach the site can sign up, which is fine for development but would need a decision before real use.
 
+### Advanced models
+
+**Extending the custom user model.** `User` now has three optional fields next to everything `AbstractUser` already gives it: `display_name`, `institution`, and `bio`. They are `blank=True`, so when I ran the migration, the users that already existed got empty text and nothing broke. I overrode `get_short_name()` to return the display name and fall back to the username, which is what the header shows. The two other ways would have been a separate `Profile` model linked one-to-one, or logging in with an email address. I picked fields on the user because it is one table with no extra join, and a few simple fields is all I need. The profile pages work on `request.user` with no id in the address, so a user can only ever see and edit their own profile.
+
+**Model inheritance.** Django has three kinds, and I use one of each:
+
+| Kind | Tables | Where I use it |
+|---|---|---|
+| Abstract base class | None for the base. Each child gets the columns in its own table | `TimeStampedModel` gives `Project` and `Run` a `created_at` and an `updated_at` |
+| Proxy model | None. It uses its parent's table | `TopRun` is the same rows as `Run`, with its own ordering and its own admin section |
+| Multi-table inheritance | One for the parent and one for the child, linked one-to-one | `ImageDataset` is a `Dataset` with a width and a height |
+
+- **`TimeStampedModel`**: `created_at` has `auto_now_add` (set once) and `updated_at` has `auto_now` (set on every `save()`). Both used to be written out in `Project` and `Run`. Moving `created_at` into the base class did not change the database, so only `updated_at` was a new column. One thing to remember: `QuerySet.update()` does not call `save()`, so it does not refresh `updated_at`. A test shows this.
+- **`TopRun`**: a proxy has `proxy = True` and no table. It orders runs by accuracy and then by fewest epochs, and its admin class only lists runs at or above `TOP_ACCURACY` (98%). It can't add runs, because it is a different view of runs that already exist.
+- **`ImageDataset`**: creating one creates both a `Dataset` row and an `ImageDataset` row. Every image dataset is a dataset, but not every dataset is an image dataset. The breast cancer data is a table of numbers, so it stays a plain `Dataset`. From a `Dataset` you reach the child with `dataset.imagedataset`, which raises `ImageDataset.DoesNotExist` when there is none, so `Dataset.image_size` catches that and returns `None`. The downside of multi-table inheritance is that reading the child's fields needs a join, so I only use it where the extra fields really belong to one kind of dataset.
+
+**Migrating a table that already has data.** The first two migrations are generated by Django. Adding `updated_at` to rows that exist is fine because Django fills it with the current time for `auto_now` fields. The third migration is written by hand with `RunPython`, because my real `digits` dataset already existed as a plain `Dataset` and needed a child row with its 8x8 size. It saves only the child's table (`save_base(raw=True)`), skips datasets that already have a child, and uses the models as they were at that point in the migration history. A test migrates from the state before it to the state after it, with a digits row in between, and also checks that running it twice does not add a second row.
+
 ## The database
 
 ```
@@ -288,10 +316,11 @@ User --owns--> Project --has many--> Run <--uses-- MLModel
 | Table | What it holds |
 |---|---|
 | `Dataset` | A real dataset: name, source, task, and its size (samples, features, classes) |
+| `ImageDataset` | A `Dataset` made of images. It adds a width and a height (multi-table inheritance) |
 | `MLModel` | A network shape, for example "MLP 128-64" (hidden layers of 128 and 64 units) |
 | `Project` | A group of runs on one dataset, owned by one user |
 | `Tag` | A label that can be put on many runs |
-| `Run` | One training run: optimizer, learning rate, batch size, epochs, accuracy, loss, notes |
+| `Run` | One training run: optimizer, learning rate, batch size, epochs, accuracy, loss, notes, and when it was created and last updated |
 
 In Django, a "model" is a database table. It has nothing to do with machine learning models, which is why the class for network shapes is called `MLModel`.
 

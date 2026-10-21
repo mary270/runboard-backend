@@ -47,6 +47,7 @@
     <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Optimizer</dt><dd>{{ run.get_optimizer_display }}</dd></div>
     <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Learning rate</dt><dd>{{ run.learning_rate }}</dd></div>
     <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Logged</dt><dd>{{ run.created_at|date:"j M Y" }}</dd></div>
+    <div class="flex justify-between px-4 py-2"><dt class="text-slate-500 dark:text-slate-400">Last updated</dt><dd>{{ run.updated_at|date:"j M Y" }}</dd></div>
   </dl>
 
   <h2 class="mt-8 font-semibold">Tags</h2>

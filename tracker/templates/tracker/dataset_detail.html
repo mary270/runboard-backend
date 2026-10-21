@@ -32,7 +32,13 @@
     </div>
   </dl>
 
-  <p class="mt-6 text-sm text-slate-500 dark:text-slate-400">Source: {{ dataset.source }}</p>
+  <p class="mt-6 text-sm text-slate-500 dark:text-slate-400">
+    Source: {{ dataset.source }}
+    {# image_size is None for a plain Dataset, and (width, height) for an ImageDataset. #}
+    {% with size=dataset.image_size %}
+      {% if size %}· Images: {{ size.0 }}×{{ size.1 }} pixels{% else %}· A table of numbers{% endif %}
+    {% endwith %}
+  </p>
 
   <h2 class="mt-8 font-semibold">Your runs</h2>
   <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">

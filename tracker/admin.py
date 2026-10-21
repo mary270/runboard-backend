@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Dataset, MLModel, Project, Run, Tag
+from .models import TOP_ACCURACY, Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun
 
 
 @admin.register(Dataset)
@@ -11,6 +11,13 @@ class DatasetAdmin(admin.ModelAdmin):
     prepopulated_fields = {'slug': ['name']}
 
 
+@admin.register(ImageDataset)
+class ImageDatasetAdmin(DatasetAdmin):
+    """Image datasets have the same fields as datasets, plus a width and a height."""
+
+    list_display = [*DatasetAdmin.list_display, 'image_width', 'image_height']
+
+
 @admin.register(MLModel)
 class MLModelAdmin(admin.ModelAdmin):
     list_display = ['name', 'hidden_layers']
@@ -19,9 +26,11 @@ class MLModelAdmin(admin.ModelAdmin):
 
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
-    list_display = ['name', 'owner', 'dataset', 'created_at']
+    list_display = ['name', 'owner', 'dataset', 'created_at', 'updated_at']
     list_filter = ['dataset']
     search_fields = ['name', 'owner__username']
+    # created_at and updated_at are set by Django, so they can be shown but not edited.
+    readonly_fields = ['created_at', 'updated_at']
 
 
 @admin.register(Tag)
@@ -43,5 +52,18 @@ class RunAdmin(admin.ModelAdmin):
     ]
     list_filter = ['optimizer', 'project__dataset', 'ml_model']
     search_fields = ['name', 'notes']
+    readonly_fields = ['created_at', 'updated_at']
     # A two-list picker instead of a long multi-select box.
     filter_horizontal = ['tags']
+
+
+@admin.register(TopRun)
+class TopRunAdmin(RunAdmin):
+    """A second admin section over the same table, through the TopRun proxy model."""
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(accuracy__gte=TOP_ACCURACY)
+
+    def has_add_permission(self, request):
+        # A proxy is another view of existing runs. New runs are added as ordinary runs.
+        return False

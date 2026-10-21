@@ -1,13 +1,17 @@
 from django.contrib import messages
 from django.contrib.auth import login
 from django.contrib.auth import views as auth_views
+from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.messages.views import SuccessMessageMixin
 from django.shortcuts import redirect
 from django.urls import reverse_lazy
 from django.utils.http import url_has_allowed_host_and_scheme
-from django.views.generic import CreateView
+from django.views.generic import CreateView, DetailView, UpdateView
 
-from .forms import LoginForm, SignUpForm
+from tracker.models import Run
+
+from .forms import LoginForm, ProfileForm, SignUpForm
+from .models import User
 
 
 class LoginView(SuccessMessageMixin, auth_views.LoginView):
@@ -74,3 +78,36 @@ class SignUpView(CreateView):
         login(self.request, self.object)
         messages.success(self.request, f'Welcome, {self.object.username}. Your account is ready.')
         return response
+
+
+class ProfileView(LoginRequiredMixin, DetailView):
+    """The logged-in user's own profile.
+
+    There is no id in the address. get_object() returns request.user, so a user can only
+    ever see and edit their own profile.
+    """
+
+    model = User
+    template_name = 'accounts/profile.html'
+    context_object_name = 'profile'
+
+    def get_object(self, queryset=None):
+        return self.request.user
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        runs = Run.objects.filter(project__owner=self.request.user)
+        context['project_count'] = self.request.user.projects.count()
+        context['run_count'] = runs.count()
+        context['best_run'] = runs.first()  # Run is ordered best accuracy first
+        return context
+
+
+class ProfileUpdateView(LoginRequiredMixin, SuccessMessageMixin, UpdateView):
+    form_class = ProfileForm
+    template_name = 'accounts/profile_form.html'
+    success_url = reverse_lazy('accounts:profile')
+    success_message = 'Your profile was updated.'
+
+    def get_object(self, queryset=None):
+        return self.request.user

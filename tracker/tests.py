@@ -1,6 +1,8 @@
 import hashlib
+import importlib
 import re
 import tempfile
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -13,15 +15,28 @@ from django.contrib.staticfiles import finders
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from django.db.migrations.executor import MigrationExecutor
 from django.db.models import ProtectedError
-from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import resolve, reverse
+from django.utils import timezone
 
 from . import views
 from .forms import ProjectForm, RunFilterForm, RunForm
 from .management.commands import train_runs
-from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
+from .models import (
+    TOP_ACCURACY,
+    Dataset,
+    ImageDataset,
+    MLModel,
+    Optimizer,
+    Project,
+    Run,
+    Tag,
+    TimeStampedModel,
+    TopRun,
+)
 
 User = get_user_model()
 
@@ -535,7 +550,7 @@ class AdminTests(TestCase):
         self.run_ = make_run(make_project())
 
     def test_every_tracker_model_is_in_the_admin(self):
-        for name in ['dataset', 'mlmodel', 'project', 'tag', 'run']:
+        for name in ['dataset', 'imagedataset', 'mlmodel', 'project', 'tag', 'run', 'toprun']:
             with self.subTest(model=name):
                 response = self.client.get(reverse(f'admin:tracker_{name}_changelist'))
 
@@ -596,6 +611,12 @@ class TrainRunsCommandTests(TestCase):
 
         self.assertEqual((digits.samples, digits.features, digits.classes), (1797, 64, 10))
         self.assertEqual((cancer.samples, cancer.features, cancer.classes), (569, 30, 2))
+
+    def test_the_digits_are_an_image_dataset_and_the_cancer_data_is_not(self):
+        self.train()
+
+        self.assertEqual(Dataset.objects.get(slug='digits').image_size, (8, 8))
+        self.assertIsNone(Dataset.objects.get(slug='breast-cancer').image_size)
 
     def test_run_results_are_measured_not_invented(self):
         self.train()
@@ -1566,3 +1587,306 @@ class PrivacyTests(TestCase):
         ]:
             with self.subTest(address=address):
                 self.assertEqual(self.client.get(address).status_code, 200)
+
+
+class TimeStampedModelTests(TestCase):
+    """An abstract base class: shared fields, written once, with no table of its own."""
+
+    def test_the_base_class_is_abstract_and_has_no_table(self):
+        self.assertTrue(TimeStampedModel._meta.abstract)
+        self.assertNotIn('tracker_timestampedmodel', connection.introspection.table_names())
+
+    def test_models_that_inherit_from_it_get_both_columns_in_their_own_table(self):
+        for model in [Project, Run]:
+            with self.subTest(model=model.__name__):
+                self.assertTrue(issubclass(model, TimeStampedModel))
+                names = {field.name for field in model._meta.get_fields()}
+                self.assertLessEqual({'created_at', 'updated_at'}, names)
+
+    def test_created_at_is_set_once_and_updated_at_on_every_save(self):
+        run = make_run(make_project())
+        created, updated = run.created_at, run.updated_at
+        # The clock is controlled, because two calls can return the same instant on Windows.
+        later = updated + timedelta(hours=1)
+
+        with patch('django.utils.timezone.now', return_value=later):
+            run.notes = 'changed'
+            run.save()
+        run.refresh_from_db()
+
+        self.assertEqual(run.created_at, created)
+        self.assertEqual(run.updated_at, later)
+
+    def test_queryset_update_does_not_refresh_updated_at(self):
+        run = make_run(make_project())
+        before = run.updated_at
+
+        Run.objects.filter(pk=run.pk).update(notes='changed by update()')
+        run.refresh_from_db()
+
+        self.assertEqual(run.notes, 'changed by update()')
+        self.assertEqual(run.updated_at, before)
+
+    def test_auto_fields_are_not_editable_in_forms(self):
+        self.assertNotIn('created_at', RunForm.base_fields)
+        self.assertFalse(Run._meta.get_field('updated_at').editable)
+
+
+class ProxyModelTests(TestCase):
+    """A proxy model: the same table, with different Python behaviour."""
+
+    def setUp(self):
+        project = make_project()
+        self.top = make_run(project, name='top', accuracy=99.0, epochs=30)
+        self.top_faster = make_run(project, name='top-faster', accuracy=99.0, epochs=10)
+        self.near = make_run(project, name='near', accuracy=TOP_ACCURACY - 0.1)
+
+    def test_a_proxy_has_no_table_of_its_own(self):
+        self.assertTrue(TopRun._meta.proxy)
+        self.assertEqual(TopRun._meta.db_table, Run._meta.db_table)
+
+    def test_a_proxy_sees_the_same_rows(self):
+        self.assertEqual(TopRun.objects.count(), Run.objects.count())
+        self.assertEqual(
+            {run.pk for run in TopRun.objects.all()}, {run.pk for run in Run.objects.all()}
+        )
+
+    def test_a_proxy_object_is_a_run(self):
+        proxy_run = TopRun.objects.get(pk=self.top.pk)
+
+        self.assertIsInstance(proxy_run, Run)
+        self.assertEqual(proxy_run.name, 'top')
+
+    def test_a_proxy_can_have_its_own_default_ordering(self):
+        # Run orders by accuracy then name. TopRun orders by accuracy, then fewest epochs.
+        self.assertEqual([run.name for run in Run.objects.all()], ['top', 'top-faster', 'near'])
+        self.assertEqual([run.name for run in TopRun.objects.all()], ['top-faster', 'top', 'near'])
+
+    def test_is_top_uses_the_threshold(self):
+        self.assertTrue(self.top.is_top)
+        self.assertFalse(self.near.is_top)
+
+
+class TopRunAdminTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser(username='admin', password='a-strong-passphrase')
+        self.client.force_login(self.admin)
+        project = make_project()
+        make_run(project, name='top-run', accuracy=99.0)
+        make_run(project, name='ordinary-run', accuracy=90.0)
+
+    def test_the_proxy_has_its_own_admin_section_that_lists_only_top_runs(self):
+        response = self.client.get(reverse('admin:tracker_toprun_changelist'))
+
+        self.assertContains(response, 'top-run')
+        self.assertNotContains(response, 'ordinary-run')
+
+    def test_the_ordinary_run_section_lists_everything(self):
+        response = self.client.get(reverse('admin:tracker_run_changelist'))
+
+        self.assertContains(response, 'top-run')
+        self.assertContains(response, 'ordinary-run')
+
+    def test_top_runs_cannot_be_added_from_the_proxy_section(self):
+        self.assertEqual(self.client.get(reverse('admin:tracker_toprun_add')).status_code, 403)
+
+    def test_the_timestamps_are_shown_but_not_editable(self):
+        run = Run.objects.get(name='top-run')
+
+        response = self.client.get(reverse('admin:tracker_run_change', args=[run.pk]))
+
+        self.assertContains(response, 'Created at')
+        self.assertContains(response, 'Updated at')
+        self.assertNotContains(response, 'name="updated_at"')
+
+
+class MultiTableInheritanceTests(TestCase):
+    """ImageDataset has its own table, linked one-to-one to its Dataset row."""
+
+    def make_images(self, **overrides):
+        values = {
+            'slug': 'digits',
+            'name': 'Handwritten digits',
+            'source': 'scikit-learn',
+            'task': 'Recognise digits.',
+            'samples': 1797,
+            'features': 64,
+            'classes': 10,
+            'image_width': 8,
+            'image_height': 8,
+        }
+        values.update(overrides)
+        return ImageDataset.objects.create(**values)
+
+    def test_creating_a_child_creates_both_rows(self):
+        self.make_images()
+
+        self.assertEqual(Dataset.objects.count(), 1)
+        self.assertEqual(ImageDataset.objects.count(), 1)
+
+    def test_each_model_has_its_own_table(self):
+        self.assertEqual(Dataset._meta.db_table, 'tracker_dataset')
+        self.assertEqual(ImageDataset._meta.db_table, 'tracker_imagedataset')
+        self.assertIn(Dataset, ImageDataset._meta.parents)
+
+    def test_the_child_inherits_the_parents_fields_and_methods(self):
+        images = self.make_images()
+
+        self.assertEqual(images.name, 'Handwritten digits')
+        self.assertEqual(str(images), 'Handwritten digits')
+        self.assertEqual(images.get_absolute_url(), '/datasets/digits/')
+        self.assertEqual(ImageDataset.objects.get(name='Handwritten digits'), images)
+
+    def test_the_child_adds_its_own_fields_and_properties(self):
+        images = self.make_images(image_width=28, image_height=28)
+
+        self.assertEqual(images.pixels, 784)
+
+    def test_the_parent_reaches_its_child_through_the_reverse_link(self):
+        self.make_images()
+
+        parent = Dataset.objects.get(slug='digits')
+
+        self.assertEqual(parent.imagedataset.image_width, 8)
+        self.assertEqual(parent.image_size, (8, 8))
+
+    def test_a_plain_dataset_has_no_image_size(self):
+        plain = make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
+
+        self.assertIsNone(plain.image_size)
+        # Reading the reverse link of a dataset that has no child row raises an error.
+        with self.assertRaises(ImageDataset.DoesNotExist):
+            _ = plain.imagedataset
+
+    def test_datasets_can_be_filtered_by_whether_they_have_a_child(self):
+        self.make_images()
+        make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
+
+        with_images = Dataset.objects.filter(imagedataset__isnull=False)
+        without_images = Dataset.objects.filter(imagedataset__isnull=True)
+
+        self.assertEqual([dataset.slug for dataset in with_images], ['digits'])
+        self.assertEqual([dataset.slug for dataset in without_images], ['breast-cancer'])
+
+    def test_deleting_the_parent_deletes_the_child(self):
+        self.make_images()
+
+        Dataset.objects.get(slug='digits').delete()
+
+        self.assertEqual(ImageDataset.objects.count(), 0)
+
+    def test_a_project_points_at_the_parent_table(self):
+        images = self.make_images()
+        project = make_project(dataset=images)
+
+        reloaded = Project.objects.get(pk=project.pk)
+
+        self.assertEqual(type(reloaded.dataset), Dataset)
+        self.assertEqual(reloaded.dataset.image_size, (8, 8))
+
+    def test_the_dataset_page_shows_the_image_size_only_for_image_datasets(self):
+        self.make_images()
+        make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
+
+        images = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
+        table = self.client.get(reverse('tracker:dataset_detail', args=['breast-cancer']))
+
+        self.assertContains(images, 'Images: 8×8 pixels')
+        self.assertContains(table, 'A table of numbers')
+        self.assertNotContains(table, 'Images:')
+
+
+class DigitsMigrationTests(TransactionTestCase):
+    """The data migration that gives an existing digits dataset its image size."""
+
+    before = [('tracker', '0002_imagedataset_toprun_project_updated_at_and_more')]
+    after = [('tracker', '0003_digits_is_an_image_dataset')]
+
+    def migrate_to(self, targets):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(targets)
+        return executor.loader.project_state(targets).apps
+
+    def tearDown(self):
+        # Leave the test database fully migrated for whatever runs next.
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
+
+    def make_plain_dataset(self, apps, slug, classes):
+        return apps.get_model('tracker', 'Dataset').objects.create(
+            slug=slug,
+            name=slug,
+            source='scikit-learn',
+            task='A task.',
+            samples=100,
+            features=10,
+            classes=classes,
+        )
+
+    def test_existing_projects_and_runs_keep_their_creation_time_as_last_updated(self):
+        old_apps = self.migrate_to([('tracker', '0001_initial')])
+        # The user table is not part of this rollback, so the current model creates the user.
+        owner = User.objects.create_user(username='old-owner')
+        dataset = self.make_plain_dataset(old_apps, 'digits', 10)
+        project = old_apps.get_model('tracker', 'Project').objects.create(
+            owner_id=owner.pk, dataset=dataset, name='Old project'
+        )
+        model = old_apps.get_model('tracker', 'MLModel').objects.create(
+            name='MLP 32', hidden_layers='32'
+        )
+        long_ago = timezone.now() - timedelta(days=30)
+        old_apps.get_model('tracker', 'Run').objects.create(
+            project=project,
+            ml_model=model,
+            name='old-run',
+            optimizer='adam',
+            learning_rate=0.01,
+            batch_size=32,
+            epochs=5,
+            accuracy=90.0,
+        )
+        for name in ('Project', 'Run'):
+            old_apps.get_model('tracker', name).objects.update(created_at=long_ago)
+
+        new_apps = self.migrate_to(self.after)
+
+        for name in ('Project', 'Run'):
+            with self.subTest(model=name):
+                row = new_apps.get_model('tracker', name).objects.get()
+                self.assertEqual(row.updated_at, row.created_at)
+                self.assertEqual(row.created_at, long_ago)
+
+    def test_an_existing_digits_dataset_gets_an_8_by_8_image_size(self):
+        old_apps = self.migrate_to(self.before)
+        self.make_plain_dataset(old_apps, 'digits', 10)
+        self.make_plain_dataset(old_apps, 'breast-cancer', 2)
+
+        new_apps = self.migrate_to(self.after)
+
+        ImageDatasetOld = new_apps.get_model('tracker', 'ImageDataset')
+        child = ImageDatasetOld.objects.get(slug='digits')
+        self.assertEqual((child.image_width, child.image_height), (8, 8))
+        # The parent row is untouched, and the other dataset gets no child row.
+        self.assertEqual(
+            new_apps.get_model('tracker', 'Dataset').objects.get(slug='digits').samples, 100
+        )
+        self.assertFalse(ImageDatasetOld.objects.filter(slug='breast-cancer').exists())
+
+    def test_running_it_on_an_empty_database_does_nothing(self):
+        self.migrate_to(self.before)
+
+        new_apps = self.migrate_to(self.after)
+
+        self.assertEqual(new_apps.get_model('tracker', 'ImageDataset').objects.count(), 0)
+
+    def test_running_it_twice_does_not_add_a_second_child_row(self):
+        old_apps = self.migrate_to(self.before)
+        self.make_plain_dataset(old_apps, 'digits', 10)
+        new_apps = self.migrate_to(self.after)
+        module = importlib.import_module('tracker.migrations.0003_digits_is_an_image_dataset')
+
+        module.attach_image_size_to_digits(new_apps, None)
+
+        self.assertEqual(new_apps.get_model('tracker', 'ImageDataset').objects.count(), 1)

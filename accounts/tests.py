@@ -4,8 +4,11 @@ import sys
 
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY, get_user_model
+from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
+
+from tracker.models import Dataset, MLModel, Optimizer, Project, Run
 
 from .models import User
 
@@ -288,6 +291,231 @@ class HeaderTests(TestCase):
         self.assertContains(response, f'action="{reverse("accounts:logout")}"')
         self.assertContains(response, 'method="post"')
         self.assertNotContains(response, reverse('accounts:signup'))
+
+
+class ProfileFieldTests(TestCase):
+    """The custom user model has extra fields on top of Django's AbstractUser."""
+
+    def test_the_profile_fields_are_optional_and_blank_by_default(self):
+        user = User.objects.create_user(username='maryam', password=PASSWORD)
+        user.full_clean()
+
+        self.assertEqual((user.display_name, user.institution, user.bio), ('', '', ''))
+
+    def test_the_built_in_user_fields_are_still_there(self):
+        user = User.objects.create_user(username='maryam', password=PASSWORD, email='m@example.com')
+
+        self.assertEqual(user.email, 'm@example.com')
+        self.assertTrue(user.check_password(PASSWORD))
+        self.assertTrue(user.is_active)
+
+    def test_get_short_name_uses_the_display_name_and_falls_back_to_the_username(self):
+        self.assertEqual(User(username='maryam').get_short_name(), 'maryam')
+        self.assertEqual(
+            User(username='maryam', display_name='Maryam R.').get_short_name(), 'Maryam R.'
+        )
+
+    def test_the_profile_address(self):
+        self.assertEqual(User(username='maryam').get_absolute_url(), '/accounts/profile/')
+
+    def test_a_display_name_that_is_too_long_is_invalid(self):
+        user = User(username='maryam', display_name='x' * 61)
+
+        with self.assertRaises(ValidationError) as caught:
+            user.full_clean(exclude=['password'])
+
+        self.assertIn('display_name', caught.exception.message_dict)
+
+
+class ProfileViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username='maryam',
+            password=PASSWORD,
+            display_name='Maryam R.',
+            institution='NUST',
+            bio='ML student.',
+        )
+        self.url = reverse('accounts:profile')
+
+    def test_visitors_are_sent_to_the_login_page(self):
+        response = self.client.get(self.url)
+
+        self.assertRedirects(
+            response, f'{reverse("accounts:login")}?next={self.url}', fetch_redirect_response=False
+        )
+
+    def test_the_profile_shows_the_users_details(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'accounts/profile.html')
+        self.assertContains(response, 'Maryam R.')
+        self.assertContains(response, '@maryam')
+        self.assertContains(response, 'NUST')
+        self.assertContains(response, 'ML student.')
+
+    def test_an_empty_profile_shows_placeholders(self):
+        self.client.force_login(User.objects.create_user(username='plain', password=PASSWORD))
+
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "You haven't written a bio yet.")
+        self.assertNotContains(response, '@plain')
+
+    def test_the_counts_only_include_the_users_own_projects_and_runs(self):
+        dataset = Dataset.objects.create(
+            slug='digits', name='Digits', source='s', task='t', samples=1, features=1, classes=10
+        )
+        model = MLModel.objects.create(name='MLP 32', hidden_layers='32')
+        mine = Project.objects.create(owner=self.user, dataset=dataset, name='Mine')
+        other = Project.objects.create(
+            owner=User.objects.create_user(username='other', password=PASSWORD),
+            dataset=dataset,
+            name='Theirs',
+        )
+        for project, name, accuracy in [(mine, 'a', 90), (mine, 'b', 97.5), (other, 'c', 99)]:
+            Run.objects.create(
+                project=project,
+                ml_model=model,
+                name=name,
+                optimizer=Optimizer.ADAM,
+                learning_rate=0.01,
+                batch_size=32,
+                epochs=10,
+                accuracy=accuracy,
+            )
+        self.client.force_login(self.user)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.context['project_count'], 1)
+        self.assertEqual(response.context['run_count'], 2)
+        self.assertEqual(response.context['best_run'].name, 'b')
+        self.assertContains(response, '97.5%')
+
+    def test_each_user_sees_their_own_profile_because_the_address_has_no_id(self):
+        other = User.objects.create_user(
+            username='other', password=PASSWORD, display_name='Someone Else'
+        )
+        self.client.force_login(other)
+
+        response = self.client.get(self.url)
+
+        self.assertContains(response, 'Someone Else')
+        self.assertNotContains(response, 'Maryam R.')
+
+
+class ProfileUpdateViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='maryam', password=PASSWORD)
+        self.client.force_login(self.user)
+        self.url = reverse('accounts:profile_edit')
+
+    def test_visitors_are_sent_to_the_login_page(self):
+        self.client.logout()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('accounts:login'), response['Location'])
+
+    def test_the_form_starts_with_the_current_values(self):
+        self.user.institution = 'NUST'
+        self.user.save()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'accounts/profile_form.html')
+        self.assertEqual(response.context['form'].initial['institution'], 'NUST')
+        self.assertEqual(
+            list(response.context['form'].fields), ['display_name', 'institution', 'bio']
+        )
+
+    def test_saving_updates_the_profile_and_the_header(self):
+        data = {'display_name': 'Maryam R.', 'institution': 'NUST', 'bio': 'ML student.'}
+
+        response = self.client.post(self.url, data, follow=True)
+
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.display_name, self.user.institution), ('Maryam R.', 'NUST'))
+        self.assertRedirects(response, reverse('accounts:profile'))
+        self.assertEqual(
+            [str(message) for message in response.context['messages']],
+            ['Your profile was updated.'],
+        )
+        self.assertContains(response, 'Signed in as')
+        self.assertContains(response, 'Maryam R.')
+
+    def test_too_long_values_show_an_error_and_save_nothing(self):
+        response = self.client.post(self.url, {'display_name': 'x' * 61})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'at most 60 characters')
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.display_name, '')
+
+    def test_the_form_cannot_change_the_username_or_make_someone_staff(self):
+        data = {'display_name': 'M', 'username': 'hacker', 'is_staff': 'on', 'is_superuser': 'on'}
+
+        self.client.post(self.url, data)
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.username, 'maryam')
+        self.assertFalse(self.user.is_staff)
+        self.assertFalse(self.user.is_superuser)
+
+    def test_a_user_can_only_edit_their_own_profile(self):
+        other = User.objects.create_user(username='other', password=PASSWORD)
+
+        self.client.post(self.url, {'display_name': 'Changed'})
+
+        other.refresh_from_db()
+        self.assertEqual(other.display_name, '')
+
+
+class UserAdminProfileTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser(username='admin', password=PASSWORD)
+        self.client.force_login(self.admin)
+
+    def test_the_change_page_has_a_profile_section(self):
+        response = self.client.get(reverse('admin:accounts_user_change', args=[self.admin.pk]))
+
+        self.assertContains(response, 'Profile')
+        self.assertContains(response, 'name="display_name"')
+        self.assertContains(response, 'name="institution"')
+        self.assertContains(response, 'name="bio"')
+
+    def test_the_add_page_asks_for_the_profile_fields_too(self):
+        response = self.client.get(reverse('admin:accounts_user_add'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="display_name"')
+
+    def test_the_list_shows_and_searches_the_new_fields(self):
+        User.objects.create_user(username='maryam', password=PASSWORD, institution='NUST')
+        url = reverse('admin:accounts_user_changelist')
+
+        self.assertContains(self.client.get(url), 'NUST')
+        self.assertContains(self.client.get(url, {'q': 'NUST'}), 'maryam')
+        self.assertNotContains(self.client.get(url, {'q': 'MIT'}), 'maryam')
+
+
+class HeaderProfileLinkTests(TestCase):
+    def test_the_header_shows_the_display_name_and_links_to_the_profile(self):
+        user = User.objects.create_user(
+            username='maryam', password=PASSWORD, display_name='Maryam R.'
+        )
+        self.client.force_login(user)
+
+        response = self.client.get(reverse('tracker:about'))
+
+        self.assertContains(response, f'href="{reverse("accounts:profile")}"')
+        self.assertContains(response, 'Maryam R.')
 
 
 def dotenv_setting_names():

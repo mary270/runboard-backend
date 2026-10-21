@@ -30,7 +30,7 @@
       <div class="grid gap-4 sm:grid-cols-2">
         {% for field in form %}
           <div {% if field.name == 'notes' or field.name == 'tags' %}class="sm:col-span-2"{% endif %}>
-            {% include 'tracker/_form_field.html' with field=field %}
+            {% include '_form_field.html' with field=field %}
           </div>
         {% endfor %}
       </div>

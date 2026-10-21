@@ -9,10 +9,16 @@
 
   <h2 class="mt-8 font-semibold">Datasets</h2>
   <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
-    {% if datasets %}
-      {{ run_count }} run{{ run_count|pluralize }} trained on {{ datasets|length }} real dataset{{ datasets|length|pluralize }}.
-    {% else %}
+    {% if not datasets %}
       No datasets yet.
+    {% elif user.is_authenticated %}
+      You have {{ run_count }} run{{ run_count|pluralize }}, trained on {{ datasets|length }} real dataset{{ datasets|length|pluralize }}.
+    {% else %}
+      {{ datasets|length }} real dataset{{ datasets|length|pluralize }} to train on.
+      <a href="{% url 'accounts:login' %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Log in</a>
+      or
+      <a href="{% url 'accounts:signup' %}" class="text-indigo-600 hover:underline dark:text-indigo-400">sign up</a>
+      to see your own runs.
     {% endif %}
   </p>
   <div class="mt-4 grid gap-4 sm:grid-cols-2">

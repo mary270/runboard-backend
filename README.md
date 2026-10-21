@@ -57,6 +57,8 @@ Then open http://localhost:8000. The admin site is at http://localhost:8000/admi
 
 Until you run `train_runs`, the database is empty and the pages say so.
 
+Projects and runs belong to the user they were trained for, and you only see your own. Log in (or sign up on the site) with the same username you gave to `train_runs`.
+
 ### Settings
 
 The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is off, so a server started without its settings shows no debug pages and refuses to start without a real secret key. For local development, copy `.env.example` to `.env` (one of the steps above), which turns `DEBUG` on. The `.env` file is ignored by git.
@@ -86,12 +88,12 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 
 ```
 config/        The Django project: settings, root URLs, WSGI and ASGI entry points
-accounts/      App for users. Holds the custom user model
+accounts/      App for users: the custom user model, and the login, logout, and sign-up pages
 tracker/       App for the tracker itself: models, pages, and the training command
   models.py            Dataset, MLModel, Project, Tag, and Run tables
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
-templates/     Project-wide templates: base layout, navigation, 404 page
+templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
 static/        Project-wide static files (favicon), and vendor/ for third-party files
 manage.py      Command-line tool for every Django command
 ```
@@ -144,7 +146,14 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Rendering a form field by field, with errors | `tracker/templates/tracker/_form_field.html` |
 | The messages framework (`messages.success`, `SuccessMessageMixin`) | `tracker/views.py`, `templates/base.html` |
 | `CreateView`, `UpdateView`, `DeleteView`, and the redirect to `get_absolute_url()` | `tracker/views.py` |
-| `LoginRequiredMixin` and `LOGIN_URL` | `tracker/views.py`, `config/settings.py` |
+| `LoginRequiredMixin`, `LOGIN_URL`, `LOGIN_REDIRECT_URL`, `LOGOUT_REDIRECT_URL` | `tracker/views.py`, `config/settings.py` |
+| Login and logout with `LoginView` and `LogoutView`, `AuthenticationForm` | `accounts/views.py`, `accounts/forms.py` |
+| Sign-up with `UserCreationForm` pointed at the custom user model, and `login()` after sign-up | `accounts/forms.py`, `accounts/views.py` |
+| Sessions, `request.user`, and `user` in templates | `templates/base.html` |
+| Password hashing and password validators | `AUTH_PASSWORD_VALIDATORS` in `config/settings.py`, `SignUpViewTests` |
+| `?next=` and safe redirects | `accounts/templates/accounts/login.html`, `LoginViewTests` |
+| Authorization: each user only reaches their own rows (404, not 403) | `OwnProjectsMixin`, `OwnRunsMixin` in `tracker/views.py`, `PrivacyTests` |
+| A form partial and a mixin shared by two apps | `templates/_form_field.html`, `config/forms.py` |
 
 ### Pages so far
 
@@ -154,16 +163,19 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/home/` | `LegacyHomeView` (`RedirectView`) | Redirects to `/` |
 | `/about/` | `AboutView` (`TemplateView`) | What RunBoard is |
 | `/datasets/` | `DatasetListView` (`ListView`) | The datasets in the database |
-| `/datasets/<slug>/` | `DatasetDetailView` (`DetailView`) | One dataset and its runs |
-| `/projects/` | `ProjectListView` (`ListView`) | All projects |
-| `/projects/<id>/` | `ProjectDetailView` (`DetailView`) | A project, its best run, and its runs |
-| `/runs/` | `RunListView` (`ListView`) | All runs, 10 per page, filterable with `?dataset=` and `?optimizer=` (checked by a plain form) |
-| `/runs/<id>/` | `RunDetailView` (`DetailView`) | One run with its settings, results, tags, and notes |
+| `/datasets/<slug>/` | `DatasetDetailView` (`DetailView`) | One dataset, and your runs on it if you are logged in |
+| `/projects/` | `ProjectListView` (`ListView`) | Your projects. Needs login |
+| `/projects/<id>/` | `ProjectDetailView` (`DetailView`) | One of your projects, its best run, and its runs. Needs login |
+| `/runs/` | `RunListView` (`ListView`) | Your runs, 10 per page, filterable with `?dataset=` and `?optimizer=` (checked by a plain form). Needs login |
+| `/runs/<id>/` | `RunDetailView` (`DetailView`) | One of your runs with its settings, results, tags, and notes. Needs login |
 | `/projects/new/` | `ProjectCreateView` (`CreateView`) | New project. Needs login |
 | `/runs/new/` | `RunCreateView` (`CreateView`) | Add a run, with starting values. Needs login |
 | `/runs/<id>/edit/` | `RunUpdateView` (`UpdateView`) | Edit your own run. Needs login |
 | `/runs/<id>/delete/` | `RunDeleteView` (`DeleteView`) | Confirm, then delete your own run. Needs login |
 | `/health/` | `HealthView` (`View`) | `{"status": "ok"}` as JSON |
+| `/accounts/login/` | `LoginView` | Log in |
+| `/accounts/logout/` | `LogoutView` | Log out (POST only) |
+| `/accounts/signup/` | `SignUpView` (`CreateView`) | Create an account |
 | `/admin/` | Django admin | Admin site |
 
 ### Why the custom user model is in the first PR
@@ -236,7 +248,33 @@ If they overlap, the `initial` passed to the form wins over the instance's value
 
 **Messages.** After a save I leave a message with `messages.success()` (or `SuccessMessageMixin`), and `base.html` shows it on the next page.
 
-**Login, for now.** The create, update, and delete views use `LoginRequiredMixin`, so a visitor who isn't logged in is sent to `LOGIN_URL`. For now that is Django's own admin login (`/admin/login/`), so log in there with your admin account before adding runs. The authentication PR replaces it with the project's own login and logout pages. Reading the pages does not need a login yet.
+The create, update, and delete views need a logged-in user. See the next section.
+
+### Authentication
+
+Authentication answers "who are you?", and authorization answers "what are you allowed to do?". Django has both built in.
+
+**How login works.** The login form sends a username and password. `authenticate()` checks them against the stored password hash (Django never stores the password itself). If they are right, `login()` puts the user's id in a session and Django sends the browser a `sessionid` cookie. On every later request the cookie brings the session back, and Django sets `request.user`. In templates the same user is called `user`, which is how the header shows "Signed in as ...". `logout()` deletes the session.
+
+| Piece | Where | What it does |
+|---|---|---|
+| `LoginView` + `AuthenticationForm` | `accounts/views.py`, `accounts/forms.py` | Shows the form, checks it, logs the user in. A wrong password and an unknown username give the same message |
+| `LogoutView` | `accounts/views.py` | Logs out. It only accepts a POST, so the header has a small form with a button. A plain link could be triggered from any other website |
+| `SignUpView` + `UserCreationForm` | `accounts/views.py`, `accounts/forms.py` | Creates the account, hashes the password, checks the password rules, and logs the new user in |
+| `LoginRequiredMixin` | `tracker/views.py` | Sends visitors who aren't logged in to the login page |
+| `LOGIN_URL`, `LOGIN_REDIRECT_URL`, `LOGOUT_REDIRECT_URL` | `config/settings.py` | Where to go |
+
+`UserCreationForm` is written for Django's built-in user, so `SignUpForm` subclasses it and names my own `User` in its `Meta`. That works because the custom user model was set up in the first PR.
+
+**Password rules** come from `AUTH_PASSWORD_VALIDATORS`: at least 8 characters, not a commonly used password, not all digits, and not too similar to the username. The sign-up page lists them, and the tests try a password that breaks each one.
+
+**`?next=`.** If a visitor opens `/runs/` without logging in, they are sent to `/accounts/login/?next=/runs/`. The login template keeps `next` in a hidden field, and after logging in they land on `/runs/`. Django ignores a `next` that points to another website, which stops "open redirect" attacks (one of the tests checks this).
+
+**Authorization.** Projects and runs belong to a user, and the views only look in the current user's rows. `OwnProjectsMixin` and `OwnRunsMixin` override `get_queryset()`, so someone else's project or run is a 404. I chose 404 over 403 on purpose: a 403 would confirm that the thing exists. Datasets are shared reference data, so anyone can see them. On a dataset page you only see your own runs on it, and a visitor is asked to log in.
+
+The mixins are listed after `LoginRequiredMixin`, so a visitor is sent to log in before the view tries to read `request.user`.
+
+Things I left out: extra fields on the user (the next PR), changing or resetting a password, and email verification. Anyone who can reach the site can sign up, which is fine for development but would need a decision before real use.
 
 ## The database
 

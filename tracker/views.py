@@ -32,6 +32,17 @@ from .forms import ProjectForm, RunFilterForm, RunForm
 from .models import Dataset, Optimizer, Project, Run
 
 
+class ReadOnlyMixin:
+    """Only answer GET and HEAD: the class-based version of @require_safe.
+
+    View.dispatch() checks the method against http_method_names, and answers anything else
+    with a 405 Method Not Allowed. These pages only read, so POST, PUT, and DELETE have no
+    business here.
+    """
+
+    http_method_names = ['get', 'head']
+
+
 class NavSectionMixin:
     """Tell the template which navigation link to highlight.
 
@@ -48,15 +59,21 @@ class NavSectionMixin:
         return context
 
 
-class ReadOnlyMixin:
-    """Only answer GET and HEAD: the class-based version of @require_safe.
+class OwnProjectsMixin:
+    """Only let a user reach their own projects.
 
-    View.dispatch() checks the method against http_method_names, and answers anything else
-    with a 405 Method Not Allowed. These pages only read, so POST, PUT, and DELETE have no
-    business here.
+    Someone else's project is a 404, not a 403. A 403 would confirm that it exists.
     """
 
-    http_method_names = ['get', 'head']
+    def get_queryset(self):
+        return Project.objects.filter(owner=self.request.user)
+
+
+class OwnRunsMixin:
+    """Only let a user reach their own runs. Someone else's run is a 404."""
+
+    def get_queryset(self):
+        return Run.objects.filter(project__owner=self.request.user)
 
 
 class HomeView(ReadOnlyMixin, NavSectionMixin, TemplateView):
@@ -66,7 +83,12 @@ class HomeView(ReadOnlyMixin, NavSectionMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['datasets'] = Dataset.objects.all()
-        context['run_count'] = Run.objects.count()
+        # Runs are private, so the count is the logged-in user's own. It is None for a
+        # visitor who is not logged in.
+        user = self.request.user
+        context['run_count'] = (
+            Run.objects.filter(project__owner=user).count() if user.is_authenticated else None
+        )
         return context
 
 
@@ -104,10 +126,11 @@ class DatasetListView(ReadOnlyMixin, NavSectionMixin, ListView):
 
 
 class DatasetDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
-    """One dataset and the runs trained on it.
+    """One dataset and the current user's runs trained on it.
 
-    DetailView looks the dataset up with the `slug` from the URL, and answers with the
-    404 page if there is none. Its default template is tracker/dataset_detail.html.
+    Datasets are shared, so anyone can see them. Runs are private, so only the logged-in
+    user's own runs are listed. DetailView looks the dataset up with the `slug` from the
+    URL, and answers with the 404 page if there is none.
     """
 
     model = Dataset
@@ -116,18 +139,26 @@ class DatasetDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        # "project__dataset" follows the foreign keys from Run to Project to Dataset.
-        context['runs'] = Run.objects.filter(project__dataset=self.object)
+        user = self.request.user
+        if user.is_authenticated:
+            # "project__dataset" and "project__owner" follow the foreign keys from Run.
+            context['runs'] = Run.objects.filter(project__dataset=self.object, project__owner=user)
+        else:
+            context['runs'] = Run.objects.none()
         return context
 
 
-class ProjectListView(ReadOnlyMixin, NavSectionMixin, ListView):
+class ProjectListView(
+    LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnProjectsMixin, ListView
+):
     model = Project
     context_object_name = 'projects'
     nav_section = 'projects'
 
 
-class ProjectDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
+class ProjectDetailView(
+    LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnProjectsMixin, DetailView
+):
     model = Project
     context_object_name = 'project'
     nav_section = 'projects'
@@ -139,8 +170,8 @@ class ProjectDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
         return context
 
 
-class RunListView(ReadOnlyMixin, NavSectionMixin, ListView):
-    """Every run, filterable from the address (/runs/?dataset=digits&optimizer=adam).
+class RunListView(LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnRunsMixin, ListView):
+    """The user's own runs, filterable from the address (/runs/?dataset=digits&optimizer=adam).
 
     paginate_by splits the rows into pages and adds `page_obj` and `is_paginated` to the
     context. Pagination needs a stable order, which Run.Meta.ordering provides.
@@ -181,7 +212,7 @@ class RunListView(ReadOnlyMixin, NavSectionMixin, ListView):
         return context
 
 
-class RunDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
+class RunDetailView(LoginRequiredMixin, ReadOnlyMixin, NavSectionMixin, OwnRunsMixin, DetailView):
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'
@@ -194,13 +225,6 @@ DEFAULT_RUN_VALUES = {
     'batch_size': 32,
     'epochs': 30,
 }
-
-
-class OwnRunsMixin:
-    """Only let a user reach their own runs. Someone else's run is a 404."""
-
-    def get_queryset(self):
-        return Run.objects.filter(project__owner=self.request.user)
 
 
 class ProjectCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):

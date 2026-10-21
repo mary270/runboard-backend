@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+
+{% block title %}Log in | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <div class="mx-auto max-w-sm">
+    <h1 class="text-xl font-semibold sm:text-2xl">Log in</h1>
+    <p class="mt-2 text-sm text-slate-600 dark:text-slate-400">Log in to see and add your own projects and runs.</p>
+
+    <form method="post" class="mt-6 space-y-4">
+      {% csrf_token %}
+
+      {% if form.non_field_errors %}
+        <div class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300" role="alert">
+          {{ form.non_field_errors }}
+        </div>
+      {% endif %}
+
+      {% for field in form %}
+        {% include '_form_field.html' with field=field %}
+      {% endfor %}
+
+      {# LoginView puts the ?next= address in the context, so it survives the form submit. #}
+      <input type="hidden" name="next" value="{{ next }}">
+
+      <button type="submit" class="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Log in</button>
+    </form>
+
+    <p class="mt-6 text-sm text-slate-600 dark:text-slate-400">
+      No account yet?
+      {# Pass ?next= on, so signing up instead of logging in still ends where the visitor was going. #}
+      <a href="{% url 'accounts:signup' %}{% if next %}?next={{ next|urlencode }}{% endif %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Sign up</a>
+    </p>
+  </div>
+{% endblock %}

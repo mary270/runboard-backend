@@ -10,9 +10,7 @@
         A project groups the runs made on one dataset.
       </p>
     </div>
-    {% if user.is_authenticated %}
-      <a href="{% url 'tracker:project_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">New project</a>
-    {% endif %}
+    <a href="{% url 'tracker:project_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">New project</a>
   </div>
 
   <div class="mt-6 grid gap-4 sm:grid-cols-2">

@@ -34,10 +34,8 @@
 
   <div class="mt-8 flex items-center justify-between">
     <h2 class="font-semibold">Runs</h2>
-    {% if user == project.owner %}
-      {# ?project= fills in the project on the "add a run" form. #}
-      <a href="{% url 'tracker:run_create' %}?project={{ project.pk }}" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700">Add a run</a>
-    {% endif %}
+    {# ?project= fills in the project on the "add a run" form. #}
+    <a href="{% url 'tracker:run_create' %}?project={{ project.pk }}" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700">Add a run</a>
   </div>
   <div class="mt-3">
     {% if runs %}

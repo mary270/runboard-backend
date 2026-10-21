@@ -8,26 +8,9 @@ for a ModelForm, the model's validators and unique constraints.
 from django import forms
 from django.core.exceptions import ValidationError
 
+from config.forms import TailwindFormMixin
+
 from .models import Dataset, Optimizer, Project, Run
-
-INPUT_CLASSES = (
-    'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm '
-    'focus:border-indigo-500 focus:outline-2 focus:outline-indigo-500/30 '
-    'dark:border-slate-700 dark:bg-slate-950'
-)
-
-
-class TailwindFormMixin:
-    """Give every input the same Tailwind classes, so they are not repeated in each form."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        for field in self.fields.values():
-            # Checkboxes are styled by the browser and drawn as a list, not as one input.
-            if isinstance(field.widget, forms.CheckboxSelectMultiple):
-                continue
-            existing = field.widget.attrs.get('class', '')
-            field.widget.attrs['class'] = f'{existing} {INPUT_CLASSES}'.strip()
 
 
 class RunFilterForm(TailwindFormMixin, forms.Form):

@@ -113,11 +113,13 @@ DATABASES = {
 
 
 # Login
-# Pages that need a logged-in user send visitors here. For now this is Django's own admin
-# login; the authentication PR replaces it with the project's login page.
+# Pages that need a logged-in user send visitors to LOGIN_URL. After logging in, users go
+# to the ?next= address if there is a safe one, and to LOGIN_REDIRECT_URL otherwise.
 # https://docs.djangoproject.com/en/6.1/ref/settings/#login-url
 
-LOGIN_URL = 'admin:login'
+LOGIN_URL = 'accounts:login'
+LOGIN_REDIRECT_URL = 'tracker:home'
+LOGOUT_REDIRECT_URL = 'tracker:home'
 
 
 # Custom user model

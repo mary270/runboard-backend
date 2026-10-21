@@ -1,8 +1,11 @@
 import hashlib
 import re
+import tempfile
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.staticfiles import finders
 from django.core.exceptions import ValidationError
@@ -10,7 +13,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import resolve, reverse
 
 from . import views
@@ -388,6 +391,18 @@ class BaseLayoutTests(TestCase):
         for source in sources:
             with self.subTest(source=source):
                 self.assertTrue(source.startswith('/static/'), source)
+
+    def test_collectstatic_gathers_the_files_for_a_real_server(self):
+        with tempfile.TemporaryDirectory() as folder, override_settings(STATIC_ROOT=folder):
+            call_command('collectstatic', interactive=False, verbosity=0)
+            gathered = Path(folder)
+
+            self.assertTrue((gathered / 'favicon.svg').exists())
+            self.assertTrue((gathered / 'vendor' / 'tailwindcss-browser-4.3.3.js').exists())
+
+    def test_static_root_is_set_and_outside_the_source_folders(self):
+        self.assertEqual(settings.STATIC_ROOT, settings.BASE_DIR / 'staticfiles')
+        self.assertNotIn(settings.STATIC_ROOT, settings.STATICFILES_DIRS)
 
     def test_the_vendored_tailwind_file_is_the_published_one(self):
         path = finders.find('vendor/tailwindcss-browser-4.3.3.js')

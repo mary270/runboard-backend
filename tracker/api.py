@@ -1,6 +1,7 @@
 """A small JSON API for scripts, authenticated with an API key.
 
-    GET  /api/runs/   the key owner's runs
+    GET  /api/runs/   the key owner's runs, best first, at most RUN_LIST_LIMIT of them. The
+                      answer says so: {"runs": [...], "limit": 100, "truncated": true}
     POST /api/runs/   add a run (a JSON body, checked by the same rules as the form)
 
 The ApiKeyAuthenticationMiddleware has already set request.user from the key by the time
@@ -48,12 +49,20 @@ def run_to_dict(run, request):
 @require_http_methods(['GET', 'POST'])
 def runs_api(request):
     if request.method == 'GET':
-        runs = (
+        # One row past the limit shows whether there are more, without a COUNT query.
+        runs = list(
             Run.objects.for_user(request.user)
             .select_related('project__dataset', 'ml_model')
-            .prefetch_related('tags')[:RUN_LIST_LIMIT]
+            .prefetch_related('tags')[: RUN_LIST_LIMIT + 1]
         )
-        return JsonResponse({'runs': [run_to_dict(run, request) for run in runs]})
+        truncated = len(runs) > RUN_LIST_LIMIT
+        return JsonResponse(
+            {
+                'runs': [run_to_dict(run, request) for run in runs[:RUN_LIST_LIMIT]],
+                'limit': RUN_LIST_LIMIT,
+                'truncated': truncated,
+            }
+        )
 
     try:
         data = json.loads(request.body)

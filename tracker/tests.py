@@ -1,8 +1,10 @@
 import hashlib
 import importlib
 import importlib.util
+import io
 import json
 import re
+import urllib.error
 from datetime import timedelta
 from io import StringIO
 from unittest.mock import patch
@@ -40,7 +42,7 @@ from django.urls import resolve, reverse
 
 from accounts.models import ApiKey
 
-from . import decorators, signals, views
+from . import api, decorators, signals, views
 from .comparison import compare_runs
 from .decorators import redirect_on, server_timing
 from .exceptions import IncompatibleRunsError, InvalidComparisonRequest, RunBoardError
@@ -3153,6 +3155,21 @@ class RunsApiTests(TestCase):
         self.assertEqual(runs[0]['project'], 'Digits baseline')
         self.assertTrue(runs[0]['url'].startswith('http://testserver/runs/'))
 
+    def test_get_says_when_the_list_was_cut_at_the_limit(self):
+        make_run(self.project, name='second', accuracy=90.0)
+        headers = {'HTTP_AUTHORIZATION': f'Bearer {self.raw_key}'}
+
+        with patch.object(api, 'RUN_LIST_LIMIT', 1):
+            cut = self.client.get(self.url, **headers).json()
+        with patch.object(api, 'RUN_LIST_LIMIT', 2):
+            whole = self.client.get(self.url, **headers).json()
+
+        self.assertEqual(
+            ([run['name'] for run in cut['runs']], cut['truncated']), (['existing'], True)
+        )
+        self.assertEqual(cut['limit'], 1)
+        self.assertEqual((len(whole['runs']), whole['truncated']), (2, False))
+
     def test_post_adds_a_run_and_answers_201(self):
         response = self.post(api_run_values(tags=[]))
 
@@ -3277,6 +3294,16 @@ class PostRunScriptTests(SimpleTestCase):
         self.assertEqual(result['epochs'], 3)
         self.assertIs(type(result['accuracy']), float)
         self.assertIs(type(result['loss']), float)
+
+    def test_an_html_error_page_is_reported_not_a_traceback(self):
+        page = io.BytesIO(b'<!doctype html><title>Not found</title>')
+        error = urllib.error.HTTPError('http://x/api/runs/', 404, 'Not Found', {}, page)
+
+        with patch.object(self.script.urllib.request, 'urlopen', side_effect=error):
+            status, answer = self.script.post_run('http://x/api/runs/', 'rb_key', {})
+
+        self.assertEqual(status, 404)
+        self.assertIn('Not found', answer['error'])
 
     def test_without_a_key_it_stops_before_training(self):
         with (

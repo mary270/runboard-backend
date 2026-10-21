@@ -13,6 +13,7 @@ import warnings
 import numpy as np
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 from django.utils.text import slugify
 from sklearn.datasets import load_breast_cancer, load_digits
 from sklearn.exceptions import ConvergenceWarning
@@ -176,27 +177,30 @@ class Command(BaseCommand):
                 warnings.simplefilter('ignore', ConvergenceWarning)
                 classifier.fit(x_train, y_train)
 
-            run = Run.objects.create(
-                project=project,
-                ml_model=network,
-                name=run_name,
-                optimizer=optimizer,
-                learning_rate=learning_rate,
-                batch_size=BATCH_SIZE,
-                # scikit-learn and numpy return numpy numbers. They are converted to plain
-                # Python numbers, because Run.save() validates, and the model's checks expect
-                # ordinary values.
-                epochs=int(classifier.n_iter_),
-                accuracy=float(round(classifier.score(x_test, y_test) * 100, 2)),
-                loss=float(round(classifier.loss_, 4)),
-                notes=f'Trained with scikit-learn MLPClassifier, seed {RANDOM_STATE}.',
-            )
             layer_count = len(network.layer_sizes)
             tag_names = [
                 Optimizer(optimizer).label,
                 f'{layer_count} hidden layer{"s" if layer_count > 1 else ""}',
             ]
-            run.tags.add(*(find_or_create(Tag, name=name)[0] for name in tag_names))
+            # The run and its tags are saved together, or not at all. A run saved without
+            # its tags would never get them: the next train_runs skips runs that exist.
+            with transaction.atomic():
+                run = Run.objects.create(
+                    project=project,
+                    ml_model=network,
+                    name=run_name,
+                    optimizer=optimizer,
+                    learning_rate=learning_rate,
+                    batch_size=BATCH_SIZE,
+                    # scikit-learn and numpy return numpy numbers. They are converted to plain
+                    # Python numbers, because Run.save() validates, and the model's checks
+                    # expect ordinary values.
+                    epochs=int(classifier.n_iter_),
+                    accuracy=float(round(classifier.score(x_test, y_test) * 100, 2)),
+                    loss=float(round(classifier.loss_, 4)),
+                    notes=f'Trained with scikit-learn MLPClassifier, seed {RANDOM_STATE}.',
+                )
+                run.tags.add(*(find_or_create(Tag, name=name)[0] for name in tag_names))
 
             created += 1
             self.stdout.write(

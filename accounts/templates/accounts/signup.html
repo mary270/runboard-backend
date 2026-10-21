@@ -9,6 +9,7 @@
 
     <form method="post" class="mt-6 space-y-4">
       {% csrf_token %}
+      <input type="hidden" name="next" value="{{ next }}">
       {% for field in form %}
         {% include '_form_field.html' with field=field %}
       {% endfor %}
@@ -17,7 +18,7 @@
 
     <p class="mt-6 text-sm text-slate-600 dark:text-slate-400">
       Already have an account?
-      <a href="{% url 'accounts:login' %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Log in</a>
+      <a href="{% url 'accounts:login' %}{% if next %}?next={{ next|urlencode }}{% endif %}" class="text-indigo-600 hover:underline dark:text-indigo-400">Log in</a>
     </p>
   </div>
 {% endblock %}

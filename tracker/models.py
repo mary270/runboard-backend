@@ -9,6 +9,8 @@ write the migrations that create the tables.
                       +--trained on--> Dataset
 """
 
+import re
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -66,11 +68,18 @@ class Dataset(models.Model):
         return reverse('tracker:dataset_detail', args=[self.slug])
 
     def _unique_slug(self):
-        """slugify(name), or slugify(name)-2, -3 and so on if that slug is already taken."""
-        base = slugify(self.name) or 'dataset'
+        """slugify(name), or slugify(name)-2, -3 and so on if that slug is already taken.
+
+        The name can be longer than the slug field allows (100 against 50 characters), so
+        the slug is cut to fit, leaving room for the -N suffix. Otherwise it would save,
+        and then full_clean() and the admin would refuse the dataset.
+        """
+        max_length = self._meta.get_field('slug').max_length
+        base = (slugify(self.name) or 'dataset')[:max_length].strip('-')
         slug, number = base, 2
         while Dataset.objects.filter(slug=slug).exclude(pk=self.pk).exists():
-            slug = f'{base}-{number}'
+            suffix = f'-{number}'
+            slug = base[: max_length - len(suffix)].strip('-') + suffix
             number += 1
         return slug
 
@@ -125,6 +134,10 @@ class ImageDataset(Dataset):
         return self.image_width * self.image_height
 
 
+# Whole numbers above 0 (no leading zero), separated by commas: "64" or "128,64".
+HIDDEN_LAYERS_PATTERN = re.compile(r'[1-9][0-9]*(,[1-9][0-9]*)*')
+
+
 class MLModel(models.Model):
     """A neural network shape, for example a single hidden layer of 64 units."""
 
@@ -139,6 +152,20 @@ class MLModel(models.Model):
 
     def __str__(self):
         return self.name
+
+    def clean(self):
+        """hidden_layers must be whole numbers above 0, separated by commas, like "128,64".
+
+        layer_sizes turns them into numbers, so a value such as "wide" or "128,64," would
+        save and then crash training. Forms and the admin call clean() through full_clean(),
+        so such values are refused there, next to the field.
+        """
+        super().clean()
+        if not HIDDEN_LAYERS_PATTERN.fullmatch(self.hidden_layers or ''):
+            raise ValidationError(
+                {'hidden_layers': 'Enter layer sizes above 0 separated by commas, like 128,64.'},
+                code='invalid_hidden_layers',
+            )
 
     @property
     def layer_sizes(self):

@@ -12,9 +12,7 @@
     {% for dataset in datasets %}
       {% include 'tracker/_dataset_card.html' with dataset=dataset %}
     {% empty %}
-      <p class="rounded-xl border border-dashed border-slate-300 px-6 py-12 text-center text-slate-500 sm:col-span-2 dark:border-slate-700">
-        No datasets yet.
-      </p>
+      {% include 'tracker/_no_data.html' %}
     {% endfor %}
   </div>
 {% endblock %}

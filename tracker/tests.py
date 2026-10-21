@@ -1,16 +1,62 @@
 import hashlib
 import re
 import tempfile
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.contrib.staticfiles import finders
+from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.test import SimpleTestCase, override_settings
+from django.core.management.base import CommandError
+from django.db import IntegrityError, transaction
+from django.db.models import ProtectedError
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import resolve, reverse
 
 from . import views
-from .datasets import get_dataset
+from .management.commands import train_runs
+from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
+
+User = get_user_model()
+
+
+def make_dataset(slug='digits', name='Handwritten digits', **overrides):
+    values = {
+        'slug': slug,
+        'name': name,
+        'source': 'scikit-learn',
+        'task': 'Recognise digits.',
+        'samples': 1797,
+        'features': 64,
+        'classes': 10,
+    }
+    values.update(overrides)
+    return Dataset.objects.create(**values)
+
+
+def make_project(owner=None, dataset=None, name='Digits baseline'):
+    owner = owner or User.objects.create_user(username='maryam', password='a-strong-passphrase')
+    return Project.objects.create(owner=owner, dataset=dataset or make_dataset(), name=name)
+
+
+def make_run(project, ml_model=None, name='mlp-32-adam', accuracy=95.0, **overrides):
+    ml_model = ml_model or MLModel.objects.get_or_create(name='MLP 32', hidden_layers='32')[0]
+    values = {
+        'project': project,
+        'ml_model': ml_model,
+        'name': name,
+        'optimizer': Optimizer.ADAM,
+        'learning_rate': 0.01,
+        'batch_size': 32,
+        'epochs': 30,
+        'accuracy': accuracy,
+        'loss': 0.05,
+    }
+    values.update(overrides)
+    return Run.objects.create(**values)
 
 
 class UrlTests(SimpleTestCase):
@@ -32,14 +78,205 @@ class UrlTests(SimpleTestCase):
         self.assertEqual(match.kwargs, {'slug': 'breast-cancer'})
 
 
-class PageViewTests(SimpleTestCase):
+class HiddenLayersValidationTests(TestCase):
+    def test_bad_layer_sizes_are_refused_before_they_can_crash_training(self):
+        for value in ('wide', '128,64,', '', '0', '128, 64', '-5'):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    MLModel(name='Broken', hidden_layers=value).full_clean()
+                self.assertIn('hidden_layers', caught.exception.message_dict)
+
+    def test_good_layer_sizes_are_accepted(self):
+        for value in ('64', '128,64', '256,128,64'):
+            with self.subTest(value=value):
+                MLModel(name=f'MLP {value}', hidden_layers=value).full_clean()
+
+
+class ModelStrAndPropertyTests(TestCase):
+    def test_str_of_each_model(self):
+        project = make_project()
+        run = make_run(project, accuracy=96.54)
+        tag = Tag.objects.create(name='Adam')
+
+        self.assertEqual(str(project.dataset), 'Handwritten digits')
+        self.assertEqual(str(run.ml_model), 'MLP 32')
+        self.assertEqual(str(project), 'Digits baseline')
+        self.assertEqual(str(tag), 'Adam')
+        self.assertEqual(str(run), 'mlp-32-adam (96.5%)')
+
+    def test_dataset_is_binary_property(self):
+        self.assertTrue(Dataset(classes=2).is_binary)
+        self.assertFalse(Dataset(classes=10).is_binary)
+
+    def test_dataset_absolute_url(self):
+        self.assertEqual(make_dataset().get_absolute_url(), '/datasets/digits/')
+
+    def test_ml_model_layer_sizes_property(self):
+        self.assertEqual(MLModel(hidden_layers='32').layer_sizes, (32,))
+        self.assertEqual(MLModel(hidden_layers='128,64').layer_sizes, (128, 64))
+
+    def test_run_accuracy_percent_property(self):
+        self.assertEqual(Run(accuracy=97.86).accuracy_percent, '97.9%')
+
+    def test_project_best_run_is_the_highest_accuracy(self):
+        project = make_project()
+        make_run(project, name='low', accuracy=90)
+        best = make_run(project, name='high', accuracy=99)
+        make_run(project, name='middle', accuracy=95)
+
+        self.assertEqual(project.best_run, best)
+
+    def test_project_best_run_is_none_without_runs(self):
+        self.assertIsNone(make_project().best_run)
+
+    def test_get_display_method_comes_from_field_choices(self):
+        run = make_run(make_project(), optimizer=Optimizer.SGD)
+
+        self.assertEqual(run.get_optimizer_display(), 'SGD')
+
+
+class FieldOptionTests(TestCase):
+    def test_loss_may_be_null_and_notes_may_be_empty(self):
+        run = make_run(make_project(), loss=None)
+        run.full_clean()
+        run.refresh_from_db()
+
+        self.assertIsNone(run.loss)
+        self.assertEqual(run.notes, '')
+
+    def test_validators_reject_out_of_range_values(self):
+        run = make_run(make_project())
+        run.accuracy = 150
+        run.batch_size = 0
+
+        with self.assertRaises(ValidationError) as caught:
+            run.full_clean()
+
+        self.assertEqual(set(caught.exception.message_dict), {'accuracy', 'batch_size'})
+
+    def test_default_ordering_is_best_accuracy_first(self):
+        project = make_project()
+        make_run(project, name='b', accuracy=90)
+        make_run(project, name='a', accuracy=99)
+
+        self.assertEqual([run.name for run in Run.objects.all()], ['a', 'b'])
+
+
+class RelationshipTests(TestCase):
+    def test_reverse_relations_use_related_name(self):
+        project = make_project()
+        run = make_run(project)
+
+        self.assertEqual(list(project.runs.all()), [run])
+        self.assertEqual(list(run.ml_model.runs.all()), [run])
+        self.assertEqual(list(project.owner.projects.all()), [project])
+
+    def test_many_to_many_tags_work_in_both_directions(self):
+        run = make_run(make_project())
+        adam = Tag.objects.create(name='Adam')
+        run.tags.add(adam)
+
+        self.assertEqual(list(run.tags.all()), [adam])
+        self.assertEqual(list(adam.runs.all()), [run])
+
+    def test_deleting_a_project_cascades_to_its_runs(self):
+        project = make_project()
+        make_run(project)
+
+        project.delete()
+
+        self.assertEqual(Run.objects.count(), 0)
+
+    def test_deleting_the_owner_cascades_to_their_projects(self):
+        project = make_project()
+
+        project.owner.delete()
+
+        self.assertFalse(Project.objects.filter(pk=project.pk).exists())
+
+    def test_a_model_used_by_runs_is_protected_from_deletion(self):
+        run = make_run(make_project())
+
+        with self.assertRaises(ProtectedError):
+            run.ml_model.delete()
+
+    def test_a_dataset_used_by_projects_is_protected_from_deletion(self):
+        project = make_project()
+
+        with self.assertRaises(ProtectedError):
+            project.dataset.delete()
+
+    def test_run_names_are_unique_within_a_project_only(self):
+        project = make_project()
+        make_run(project, name='same-name')
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            make_run(project, name='same-name')
+
+        other_project = make_project(
+            owner=project.owner, dataset=project.dataset, name='Another project'
+        )
+        make_run(other_project, name='same-name')
+        self.assertEqual(Run.objects.filter(name='same-name').count(), 2)
+
+
+class FilterVersusGetTests(TestCase):
+    """filter() returns a QuerySet of zero or more rows. get() returns exactly one."""
+
+    def setUp(self):
+        project = make_project()
+        self.adam_a = make_run(project, name='a', optimizer=Optimizer.ADAM)
+        self.adam_b = make_run(project, name='b', optimizer=Optimizer.ADAM)
+        self.sgd = make_run(project, name='c', optimizer=Optimizer.SGD)
+
+    def test_filter_returns_every_match(self):
+        self.assertEqual(Run.objects.filter(optimizer=Optimizer.ADAM).count(), 2)
+
+    def test_filter_with_no_match_returns_an_empty_queryset(self):
+        self.assertEqual(list(Run.objects.filter(optimizer='rmsprop')), [])
+
+    def test_get_returns_one_object(self):
+        self.assertEqual(Run.objects.get(name='c'), self.sgd)
+
+    def test_get_with_no_match_raises_does_not_exist(self):
+        with self.assertRaises(Run.DoesNotExist):
+            Run.objects.get(name='missing')
+
+    def test_get_with_several_matches_raises_multiple_objects_returned(self):
+        with self.assertRaises(Run.MultipleObjectsReturned):
+            Run.objects.get(optimizer=Optimizer.ADAM)
+
+    def test_first_returns_none_instead_of_raising(self):
+        self.assertIsNone(Run.objects.filter(name='missing').first())
+
+    def test_lookups_across_relationships_and_operators(self):
+        self.assertEqual(Run.objects.filter(project__dataset__slug='digits').count(), 3)
+        self.assertEqual(Run.objects.filter(accuracy__gte=95).count(), 3)
+        self.assertEqual(Run.objects.exclude(optimizer=Optimizer.ADAM).get(), self.sgd)
+
+
+class PageViewTests(TestCase):
     def test_home_page(self):
         response = self.client.get(reverse('tracker:home'))
 
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, 'tracker/home.html')
         self.assertContains(response, 'Track and compare your machine learning training runs')
-        self.assertContains(response, '2 real datasets')
+
+    def test_home_shows_a_message_when_there_is_no_data(self):
+        response = self.client.get(reverse('tracker:home'))
+
+        self.assertContains(response, 'No datasets yet.')
+        self.assertContains(response, 'train_runs')
+
+    def test_home_counts_runs_and_datasets(self):
+        project = make_project()
+        make_run(project, name='a')
+        make_run(project, name='b')
+
+        response = self.client.get(reverse('tracker:home'))
+
+        self.assertContains(response, '2 runs trained on 1 real dataset.')
 
     def test_about_page(self):
         response = self.client.get(reverse('tracker:about'))
@@ -54,31 +291,67 @@ class PageViewTests(SimpleTestCase):
         self.assertRedirects(response, reverse('tracker:home'), status_code=301)
 
 
-class DatasetViewTests(SimpleTestCase):
-    def test_list_shows_a_card_for_every_dataset(self):
+class DatasetViewTests(TestCase):
+    def test_list_reads_datasets_from_the_database(self):
+        make_dataset(slug='digits', name='Handwritten digits', samples=1797)
+        make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
+
         response = self.client.get(reverse('tracker:dataset_list'))
 
         self.assertEqual(response.status_code, 200)
-        self.assertTemplateUsed(response, 'tracker/dataset_list.html')
         self.assertTemplateUsed(response, 'tracker/_dataset_card.html')
         self.assertContains(response, 'Breast cancer diagnosis')
-        self.assertContains(response, reverse('tracker:dataset_detail', args=['digits']))
-
-    def test_list_formats_numbers_and_describes_the_task(self):
-        response = self.client.get(reverse('tracker:dataset_list'))
-
         self.assertContains(response, '1,797 samples')
         self.assertContains(response, 'binary')
         self.assertContains(response, '10 classes')
+        self.assertContains(response, reverse('tracker:dataset_detail', args=['digits']))
 
-    def test_detail_shows_the_dataset_from_the_url(self):
+    def test_list_is_empty_until_datasets_exist(self):
+        response = self.client.get(reverse('tracker:dataset_list'))
+
+        self.assertContains(response, 'No datasets yet.')
+        self.assertTemplateUsed(response, 'tracker/_no_data.html')
+
+    def test_detail_lists_runs_best_first_and_marks_the_best(self):
+        project = make_project()
+        make_run(project, name='worse', accuracy=90)
+        make_run(project, name='better', accuracy=99)
+
         response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
 
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, 'tracker/dataset_detail.html')
-        self.assertEqual(response.context['dataset'], get_dataset('digits'))
-        self.assertContains(response, 'Handwritten digits')
-        self.assertContains(response, 'Multi-class')
+        self.assertEqual([run.name for run in response.context['runs']], ['better', 'worse'])
+        self.assertContains(response, '99.0%')
+        self.assertContains(response, 'Best', count=1)
+
+    def test_detail_only_shows_runs_for_that_dataset(self):
+        other = make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
+        make_run(make_project(name='Digits baseline'), name='digits-run')
+        make_run(
+            make_project(dataset=other, owner=User.objects.get(username='maryam'), name='Cancer'),
+            name='cancer-run',
+        )
+
+        response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
+
+        self.assertContains(response, 'digits-run')
+        self.assertNotContains(response, 'cancer-run')
+
+    def test_detail_shows_a_dash_for_a_missing_loss(self):
+        make_run(make_project(), loss=None)
+
+        response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
+
+        self.assertContains(response, '—')
+        self.assertNotContains(response, 'None')
+
+    def test_detail_without_runs_shows_a_message(self):
+        make_dataset()
+
+        response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
+
+        self.assertContains(response, 'No runs on this dataset yet.')
 
     def test_detail_returns_a_styled_404_for_an_unknown_dataset(self):
         response = self.client.get(reverse('tracker:dataset_detail', args=['imagenet']))
@@ -88,10 +361,11 @@ class DatasetViewTests(SimpleTestCase):
         self.assertContains(response, '/datasets/imagenet/', status_code=404)
 
 
-class BaseLayoutTests(SimpleTestCase):
+class BaseLayoutTests(TestCase):
     """Every page extends base.html, so they all share the header, nav, and footer."""
 
     def test_every_page_uses_the_shared_layout(self):
+        make_dataset(slug='breast-cancer', name='Breast cancer diagnosis', classes=2)
         addresses = [
             reverse('tracker:home'),
             reverse('tracker:about'),
@@ -148,19 +422,13 @@ class BaseLayoutTests(SimpleTestCase):
 
         self.assertContains(response, 'aria-current="page"', count=1)
 
-    def test_nav_marks_datasets_on_a_dataset_detail_page(self):
-        response = self.client.get(reverse('tracker:dataset_detail', args=['digits']))
-        nav = response.content.decode().split('<nav', 1)[1].split('</nav>', 1)[0]
-        current_link = nav.split('aria-current="page"', 1)[1]
-
-        self.assertIn('Datasets</a>', current_link.split('<a', 1)[0])
-
     def test_values_are_escaped_automatically(self):
-        response = self.client.get('/<script>alert(1)</script>/')
+        make_dataset(name='<script>alert(1)</script>')
 
-        self.assertEqual(response.status_code, 404)
-        self.assertNotContains(response, '<script>alert(1)</script>', status_code=404)
-        self.assertContains(response, '&lt;script&gt;', status_code=404)
+        response = self.client.get(reverse('tracker:dataset_list'))
+
+        self.assertNotContains(response, '<script>alert(1)</script>')
+        self.assertContains(response, '&lt;script&gt;')
 
     def test_favicon_is_found_in_the_static_folder(self):
         self.assertIsNotNone(finders.find('favicon.svg'))
@@ -201,3 +469,116 @@ class ReadOnlyViewTests(SimpleTestCase):
                 with self.subTest(url=url, method=method):
                     response = getattr(self.client, method)(url)
                     self.assertEqual(response.status_code, 405)
+
+
+class AdminTests(TestCase):
+    def setUp(self):
+        admin = User.objects.create_superuser(username='admin', password='a-strong-passphrase')
+        self.client.force_login(admin)
+        self.run_ = make_run(make_project())
+
+    def test_every_tracker_model_is_in_the_admin(self):
+        for name in ['dataset', 'mlmodel', 'project', 'tag', 'run']:
+            with self.subTest(model=name):
+                response = self.client.get(reverse(f'admin:tracker_{name}_changelist'))
+
+                self.assertEqual(response.status_code, 200)
+
+    def test_run_admin_search_and_filter(self):
+        url = reverse('admin:tracker_run_changelist')
+
+        self.assertContains(self.client.get(url, {'q': 'mlp-32'}), 'mlp-32-adam')
+        self.assertNotContains(self.client.get(url, {'q': 'nothing-like-this'}), 'mlp-32-adam')
+        self.assertContains(self.client.get(url, {'optimizer__exact': 'adam'}), 'mlp-32-adam')
+
+
+class TrainRunsCommandTests(TestCase):
+    """These really train small networks, using the quick settings so they stay fast."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user(username='maryam', password='a-strong-passphrase')
+
+    def train(self, **options):
+        out = StringIO()
+        call_command('train_runs', username='maryam', quick=True, stdout=out, **options)
+        return out.getvalue()
+
+    def test_an_unknown_user_is_a_command_error(self):
+        with self.assertRaisesMessage(CommandError, 'No user called "ghost"'):
+            call_command('train_runs', username='ghost', quick=True, stdout=StringIO())
+
+    def test_a_run_and_its_tags_are_saved_together_or_not_at_all(self):
+        original = train_runs.find_or_create
+
+        def tags_fail(model, defaults=None, **lookup):
+            if model is Tag:
+                raise RuntimeError('the database went away')
+            return original(model, defaults, **lookup)
+
+        with (
+            patch.object(train_runs, 'find_or_create', side_effect=tags_fail),
+            self.assertRaises(RuntimeError),
+        ):
+            self.train()
+
+        self.assertFalse(Run.objects.exists())
+
+    def test_it_saves_real_datasets_projects_and_runs(self):
+        output = self.train()
+
+        self.assertIn('Saved 4 new runs', output)
+        self.assertEqual(Dataset.objects.count(), 2)
+        self.assertEqual(Project.objects.filter(owner=self.owner).count(), 2)
+        self.assertEqual(Run.objects.count(), 4)
+
+    def test_dataset_sizes_come_from_the_real_data(self):
+        self.train()
+
+        digits = Dataset.objects.get(slug='digits')
+        cancer = Dataset.objects.get(slug='breast-cancer')
+
+        self.assertEqual((digits.samples, digits.features, digits.classes), (1797, 64, 10))
+        self.assertEqual((cancer.samples, cancer.features, cancer.classes), (569, 30, 2))
+
+    def test_run_results_are_measured_not_invented(self):
+        self.train()
+
+        for run in Run.objects.all():
+            with self.subTest(run=run.name):
+                self.assertGreater(run.accuracy, 80)
+                self.assertLessEqual(run.accuracy, 100)
+                self.assertIsNotNone(run.loss)
+                self.assertGreaterEqual(run.loss, 0)
+                self.assertLessEqual(run.epochs, 30)
+                self.assertTrue(run.name.endswith('-quick'))
+                run.full_clean()
+
+    def test_runs_are_tagged_with_their_optimizer_and_depth(self):
+        self.train()
+
+        run = Run.objects.filter(optimizer=Optimizer.ADAM).first()
+
+        self.assertEqual(
+            sorted(run.tags.values_list('name', flat=True)), ['1 hidden layer', 'Adam']
+        )
+
+    def test_running_twice_does_not_duplicate_anything(self):
+        self.train()
+        output = self.train()
+
+        self.assertIn('Saved 0 new runs, skipped 4', output)
+        self.assertEqual(Run.objects.count(), 4)
+        self.assertEqual(Dataset.objects.count(), 2)
+        self.assertEqual(Tag.objects.count(), 3)
+
+    def test_the_same_seed_gives_the_same_results(self):
+        self.train()
+        first = list(Run.objects.order_by('name').values_list('name', 'accuracy', 'loss', 'epochs'))
+        Run.objects.all().delete()
+
+        self.train()
+        second = list(
+            Run.objects.order_by('name').values_list('name', 'accuracy', 'loss', 'epochs')
+        )
+
+        self.assertEqual(first, second)

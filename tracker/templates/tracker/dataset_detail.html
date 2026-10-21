@@ -27,10 +27,61 @@
     <div class="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
       <dt class="text-xs text-slate-500 dark:text-slate-400">Task</dt>
       <dd class="mt-1 text-lg font-semibold">
-        {% if dataset.classes == 2 %}Binary{% else %}Multi-class{% endif %}
+        {% if dataset.is_binary %}Binary{% else %}Multi-class{% endif %}
       </dd>
     </div>
   </dl>
 
   <p class="mt-6 text-sm text-slate-500 dark:text-slate-400">Source: {{ dataset.source }}</p>
+
+  <h2 class="mt-8 font-semibold">Runs</h2>
+  <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
+    Real training results, best accuracy first. Accuracy is measured on test data the
+    network never saw while training.
+  </p>
+
+  {% if runs %}
+    <div class="mt-4 overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <table class="w-full whitespace-nowrap text-left text-sm">
+        <thead class="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <tr>
+            <th scope="col" class="px-3 py-2 font-medium">Run</th>
+            <th scope="col" class="px-3 py-2 font-medium">Model</th>
+            <th scope="col" class="px-3 py-2 font-medium">Optimizer</th>
+            <th scope="col" class="px-3 py-2 font-medium">LR</th>
+            <th scope="col" class="px-3 py-2 font-medium">Batch</th>
+            <th scope="col" class="px-3 py-2 font-medium">Epochs</th>
+            <th scope="col" class="px-3 py-2 font-medium">Accuracy</th>
+            <th scope="col" class="px-3 py-2 font-medium">Loss</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+          {% for run in runs %}
+            <tr {% if forloop.first %}class="bg-emerald-50 dark:bg-emerald-950/40"{% endif %}>
+              <td class="px-3 py-2 font-medium">
+                {{ run.name }}
+                {% if forloop.first %}
+                  <span class="ml-2 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">Best</span>
+                {% endif %}
+              </td>
+              <td class="px-3 py-2">{{ run.ml_model.name }}</td>
+              {# get_optimizer_display is added by Django for any field with choices. #}
+              <td class="px-3 py-2">{{ run.get_optimizer_display }}</td>
+              <td class="px-3 py-2 tabular-nums">{{ run.learning_rate }}</td>
+              <td class="px-3 py-2 tabular-nums">{{ run.batch_size }}</td>
+              <td class="px-3 py-2 tabular-nums">{{ run.epochs }}</td>
+              <td class="px-3 py-2 font-semibold tabular-nums">{{ run.accuracy_percent }}</td>
+              <td class="px-3 py-2 tabular-nums">
+                {% if run.loss is not None %}{{ run.loss|floatformat:4 }}{% else %}—{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="mt-4 rounded-xl border border-dashed border-slate-300 px-6 py-10 text-center text-sm text-slate-500 dark:border-slate-700">
+      No runs on this dataset yet.
+    </div>
+  {% endif %}
 {% endblock %}

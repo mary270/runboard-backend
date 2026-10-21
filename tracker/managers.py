@@ -16,12 +16,23 @@ from django.db import models
 TOP_ACCURACY = 98.0
 
 
+# Users with this permission (Reviewers and Admins) can see every user's work.
+VIEW_ALL = 'tracker.view_all_runs'
+
+
 class ProjectQuerySet(models.QuerySet):
     def for_user(self, user):
         """The user's own projects. A visitor who is not logged in has none."""
         if not user.is_authenticated:
             return self.none()
         return self.filter(owner=user)
+
+    def visible_to(self, user):
+        """What the user may look at: everyone's with view_all_runs, otherwise their own.
+
+        for_user() stays for changing things: nobody edits someone else's work here.
+        """
+        return self.all() if user.has_perm(VIEW_ALL) else self.for_user(user)
 
 
 class RunQuerySet(models.QuerySet):
@@ -31,6 +42,10 @@ class RunQuerySet(models.QuerySet):
             return self.none()
         # project__owner follows the foreign key from Run to Project.
         return self.filter(project__owner=user)
+
+    def visible_to(self, user):
+        """Everyone's runs with view_all_runs, otherwise the user's own."""
+        return self.all() if user.has_perm(VIEW_ALL) else self.for_user(user)
 
     def top(self):
         """Runs at or above TOP_ACCURACY."""
@@ -51,7 +66,9 @@ class RunQuerySet(models.QuerySet):
         - prefetch_related() runs one more query for a "many" relation, and Python joins
           the results. A run has many tags, so a JOIN would repeat each run once per tag.
         """
-        return self.select_related('project__dataset', 'ml_model').prefetch_related('tags')
+        return self.select_related(
+            'project__dataset', 'project__owner', 'ml_model'
+        ).prefetch_related('tags')
 
 
 class TrainingJobQuerySet(models.QuerySet):
@@ -60,6 +77,10 @@ class TrainingJobQuerySet(models.QuerySet):
         if not user.is_authenticated:
             return self.none()
         return self.filter(project__owner=user)
+
+    def visible_to(self, user):
+        """Everyone's jobs with view_all_runs, otherwise the user's own."""
+        return self.all() if user.has_perm(VIEW_ALL) else self.for_user(user)
 
 
 class RunManager(models.Manager.from_queryset(RunQuerySet)):

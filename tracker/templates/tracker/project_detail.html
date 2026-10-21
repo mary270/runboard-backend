@@ -36,9 +36,14 @@
   <div class="mt-8 flex items-center justify-between">
     <h2 class="font-semibold">Runs</h2>
     <div class="flex gap-2">
-      <a href="{% url 'tracker:training_job_create' project.pk %}" class="rounded-lg border border-indigo-300 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950">Train a network</a>
-      {# ?project= fills in the project on the "add a run" form. #}
-      <a href="{% url 'tracker:run_create' %}?project={{ project.pk }}" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700">Add a run</a>
+      {# Only the owner changes a project, and only if their role allows it. #}
+      {% if is_owner and perms.tracker.add_trainingjob %}
+        <a href="{% url 'tracker:training_job_create' project.pk %}" class="rounded-lg border border-indigo-300 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950">Train a network</a>
+      {% endif %}
+      {% if is_owner and perms.tracker.add_run %}
+        {# ?project= fills in the project on the "add a run" form. #}
+        <a href="{% url 'tracker:run_create' %}?project={{ project.pk }}" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700">Add a run</a>
+      {% endif %}
     </div>
   </div>
   <div class="mt-3">

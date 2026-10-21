@@ -284,6 +284,11 @@ class Run(TimeStampedModel):
 
     class Meta:
         ordering = ['-accuracy', 'name']
+        # A custom permission, next to the four Django makes (add, change, delete, view).
+        # The Reviewer and Admin roles have it (accounts/roles.py).
+        permissions = [
+            ('view_all_runs', "Can see every user's projects, runs and training jobs"),
+        ]
         constraints = [
             models.UniqueConstraint(fields=['project', 'name'], name='unique_run_name_per_project'),
             # Database-level checks. They protect the table even from code that skips

@@ -11,7 +11,9 @@
         Every training run, best accuracy first.
       </p>
     </div>
-    <a href="{% url 'tracker:run_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Add run</a>
+    {% if perms.tracker.add_run %}
+      <a href="{% url 'tracker:run_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Add run</a>
+    {% endif %}
   </div>
 
   {# A plain GET form: submitting it puts the choices in the address, e.g. ?dataset=digits. #}
@@ -51,6 +53,8 @@
       <div class="rounded-xl border border-dashed border-slate-300 px-6 py-10 text-center text-sm text-slate-500 dark:border-slate-700">
         {% if filter_form.has_changed %}
           No runs match these filters.
+        {% elif not perms.tracker.add_run %}
+          Nobody has saved a run yet.
         {% else %}
           You have no runs yet.
           <a href="{% url 'tracker:run_create' %}" class="text-indigo-600 underline dark:text-indigo-400">Add a run</a>,

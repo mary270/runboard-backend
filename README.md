@@ -6,6 +6,7 @@ The Django backend for [RunBoard](https://github.com/mary270/runboard), my ML ex
 
 - **Real results only.** Every run comes from a real scikit-learn neural network trained on a real dataset (breast cancer diagnosis and handwritten digits), measured on test data it never saw.
 - **Accounts.** Sign up, log in, edit a profile. Each user only sees their own projects and runs.
+- **Roles.** Researchers work on their own data, Reviewers (such as a supervisor) read everyone's without changing anything, and Admins manage the users.
 - **Projects and runs.** Group runs by dataset, add, edit, and delete runs, filter them, see the top runs, and compare two runs side by side.
 - **Background training.** Choose a network and train it in the background with Celery. The job page shows the progress, and the result is saved as a run.
 - **An API for scripts.** Create an API key on your profile, and a training script on another computer can send its results (`scripts/post_run.py`).
@@ -112,6 +113,7 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 | `python manage.py migrate` | Applies migrations to the database |
 | `python manage.py createsuperuser` | Creates an admin account |
 | `python manage.py train_runs --username <name>` | Trains real networks and saves each result as a run. Add `--quick` for a fast try-out |
+| `python manage.py set_role <username> <researcher, reviewer, or admin>` | Gives a user a role (see "Roles") |
 | `python manage.py refresh_summaries` | Recalculates every project's run count and best accuracy, and fixes the wrong ones |
 | `celery -A config worker --pool=solo --loglevel=info` | Starts a Celery worker, which runs the background training jobs (see "Background training with Celery") |
 | `celery -A config beat` | Starts Celery beat, which sends the scheduled tasks |
@@ -128,6 +130,9 @@ config/        The Django project: settings, root URLs, WSGI and ASGI entry poin
                Celery app (config/celery.py)
 accounts/      App for users: the custom user model, the login, logout, and sign-up pages,
                API keys, and the API key middleware (accounts/middleware.py)
+  roles.py             The roles (Researcher, Reviewer, Admin) and their permissions
+  signals.py           Gives every new user a role
+  management/commands/set_role.py   Gives a user a role from the terminal
 tracker/       App for the tracker itself: models, pages, and the training command
   models.py            Dataset, MLModel, Project, Tag, and Run tables
   managers.py          Custom managers and QuerySets (Run.objects.for_user(), top(), ...)
@@ -153,7 +158,7 @@ manage.py      Command-line tool for every Django command
 
 ## How it was built
 
-The backend was built in 16 small pull requests, one topic each. They are **stacked**: each PR is based on the one before it, so each shows only its own changes, and they are reviewed in order. Every PR has a description, a "How to test" section, and screenshots, and CI checks each one.
+The backend was built in 17 small pull requests, one topic each. They are **stacked**: each PR is based on the one before it, so each shows only its own changes, and they are reviewed in order. Every PR has a description, a "How to test" section, and screenshots, and CI checks each one.
 
 | PR | Title | Topics |
 |---|---|---|
@@ -173,6 +178,7 @@ The backend was built in 16 small pull requests, one topic each. They are **stac
 | [#14](https://github.com/mary270/runboard-backend/pull/14) | Use advanced queries: select/prefetch_related, bulk and get/update_or_create | `select_related`, `prefetch_related`, `get_or_create`, `update_or_create`, `bulk_create`, `bulk_update`, `annotate`, `aggregate` |
 | [#15](https://github.com/mary270/runboard-backend/pull/15) | Train networks in the background with Celery and Redis | Celery, Redis, tasks, `on_commit()`, beat, testing a worker |
 | [#16](https://github.com/mary270/runboard-backend/pull/16) | Complete the README | This README: the topic map, the PR list, tests, and production notes |
+| [#17](https://github.com/mary270/runboard-backend/pull/17) | Add roles: Researcher, Reviewer, and Admin | Groups and permissions, a custom permission, `PermissionRequiredMixin`, `perms` in templates, 403 vs 404, `post_migrate` |
 
 ### Where each topic of the assignment is
 
@@ -198,6 +204,7 @@ The backend was built in 16 small pull requests, one topic each. They are **stac
 | `bulk_create`, `bulk_update` | [#14](https://github.com/mary270/runboard-backend/pull/14) | `train_runs.py`, `refresh_summaries.py` |
 | `select_related`, `prefetch_related` | [#14](https://github.com/mary270/runboard-backend/pull/14) | `RunQuerySet.with_related()` |
 | Redis, RabbitMQ, and Celery | [#15](https://github.com/mary270/runboard-backend/pull/15) | `config/celery.py`, `tracker/tasks.py` |
+| Roles and permissions | [#17](https://github.com/mary270/runboard-backend/pull/17) | `accounts/roles.py`, `RoleRequiredMixin` in `tracker/views.py`, [Roles](#roles) |
 | Linting | [#1](https://github.com/mary270/runboard-backend/pull/1) | `pyproject.toml`, `.github/workflows/` |
 
 Each topic also has its own section below, under "Django concepts used", with the reasons for the choices I made.
@@ -252,7 +259,14 @@ Each topic also has its own section below, under "Django concepts used", with th
 | Sessions, `request.user`, and `user` in templates | `templates/base.html` |
 | Password hashing and password validators | `AUTH_PASSWORD_VALIDATORS` in `config/settings.py`, `SignUpViewTests` |
 | `?next=` and safe redirects | `accounts/templates/accounts/login.html`, `LoginViewTests` |
-| Authorization: each user only reaches their own rows (404, not 403) | `OwnProjectsMixin`, `OwnRunsMixin` in `tracker/views.py`, `PrivacyTests` |
+| Authorization: each user only reaches their own rows (404, not 403) | `VisibleProjectsMixin`, `OwnRunsMixin` in `tracker/views.py`, `PrivacyTests` |
+| Roles as Groups, and the permissions Django makes for each model | `accounts/roles.py` |
+| A custom permission in `Meta.permissions` (`view_all_runs`) | `Run` in `tracker/models.py`, `tracker/migrations/0007_run_view_all_runs_permission.py` |
+| `PermissionRequiredMixin`, `@permission_required`, and `user.has_perm()` | `RoleRequiredMixin`, `run_compare` in `tracker/views.py`, `tracker/api.py` |
+| `perms` in templates: only offering what the role allows | `project_detail.html`, `run_detail.html`, `_runs_table.html` |
+| A 403 page (`PermissionDenied`) next to the 404 | `templates/403.html` |
+| Creating groups with `post_migrate`, and giving existing rows a role with `RunPython` | `accounts/apps.py`, `accounts/migrations/0004_give_existing_users_a_role.py` |
+| A `post_save` signal on the user model | `accounts/signals.py` |
 | A form partial and a mixin shared by two apps | `templates/_form_field.html`, `config/forms.py` |
 | Extending a custom user model with fields, and overriding a built-in method (`get_short_name()`) | `accounts/models.py` |
 | Extending `UserAdmin` with extra fieldsets | `accounts/admin.py` |
@@ -424,11 +438,37 @@ Authentication answers "who are you?", and authorization answers "what are you a
 
 **`?next=`.** If a visitor opens `/runs/` without logging in, they are sent to `/accounts/login/?next=/runs/`. The login template keeps `next` in a hidden field, and after logging in they land on `/runs/`. Django ignores a `next` that points to another website, which stops "open redirect" attacks (one of the tests checks this).
 
-**Authorization.** Projects and runs belong to a user, and the views only look in the current user's rows. `OwnProjectsMixin` and `OwnRunsMixin` override `get_queryset()`, so someone else's project or run is a 404. I chose 404 over 403 on purpose: a 403 would confirm that the thing exists. Datasets are shared reference data, so anyone can see them. On a dataset page you only see your own runs on it, and a visitor is asked to log in.
+**Authorization.** Projects and runs belong to a user, and the views only look in the rows the user may see (see [Roles](#roles) for Reviewers and Admins). The mixins override `get_queryset()`, so someone else's project or run is a 404. I chose 404 over 403 on purpose: a 403 would confirm that the thing exists. Datasets are shared reference data, so anyone can see them. On a dataset page you only see your own runs on it, and a visitor is asked to log in.
 
 The mixins are listed after `LoginRequiredMixin`, so a visitor is sent to log in before the view tries to read `request.user`.
 
 Things I left out: changing or resetting a password, and email verification. (The extra profile fields came later, in "Advanced models".) Anyone who can reach the site can sign up, which is fine for development but would need a decision before real use.
+
+### Roles
+
+Every user has one role, and the role decides what they can do:
+
+| Role | Who | Can |
+|---|---|---|
+| **Researcher** | Everyone who signs up | Work on their own projects, runs, and training jobs |
+| **Reviewer** | A supervisor or mentor | Read **everyone's** projects, runs, and jobs, and change nothing |
+| **Admin** | Whoever runs the site | All the tracker data in the admin site, and give people roles. Not a superuser: it can't change permissions or groups, or make anyone a superuser |
+
+**How it's built.** Django's own permission system does the work:
+
+- Django makes four permissions for every model: `add_run`, `change_run`, `delete_run`, and `view_run`. `Run.Meta.permissions` adds a fifth, my own: `view_all_runs`.
+- A role is a **Group**, and a group holds permissions. `accounts/roles.py` lists which permissions each role has, and `setup_roles()` makes the groups match after every `migrate` (a `post_migrate` receiver). A data migration gives the users who already existed a role, and a `post_save` signal gives every new user one (Researcher, or Admin for a superuser).
+- Views name what they need: `permission_required = 'tracker.add_run'`. `RoleRequiredMixin` is `LoginRequiredMixin` plus `PermissionRequiredMixin`. The function view uses `@permission_required(..., raise_exception=True)`, and the API checks `request.user.has_perm()`, so a Reviewer's API key can read but not post.
+- `visible_to(user)` on the QuerySets returns everyone's rows for a user with `view_all_runs`, and the user's own otherwise. Pages that **show** data use it. Pages that **change** data keep `for_user()`: nobody edits someone else's work on the site, not even an Admin (who can use the admin site for that).
+- Templates check `perms`: `{% if perms.tracker.add_run %}` hides the buttons a role can't use. The header and the profile show the role, and Reviewers and Admins get an Owner column in the runs tables.
+
+**403 or 404?** A Reviewer who opens an edit page gets a **403**: they can see the run, so its existence is no secret, they just aren't allowed to change it. Someone opening another user's private run still gets a **404**, so they don't learn that it exists.
+
+**Changing a role.** In the admin site, the user page has one **Role** choice instead of the groups and permissions boxes, and saving it goes through `assign_role()`, so `is_staff` follows the role and a user never has two roles. A user who isn't a superuser can't tick `is_superuser`, or change or delete a superuser's account (which would let them reset its password). From the terminal:
+
+```bash
+python manage.py set_role maryam reviewer
+```
 
 ### Advanced models
 
@@ -729,11 +769,12 @@ The command uses `update_or_create()` for the datasets, `get_or_create()` for pr
 python manage.py test
 ```
 
-The tests are in `accounts/tests.py` and `tracker/tests.py`, and `python manage.py test` prints how many ran. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
+The tests are in `accounts/tests.py`, `accounts/test_roles.py`, and `tracker/tests.py`, and `python manage.py test` prints how many ran. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
 
 What they cover, besides each page and form:
 
 - **Privacy**: someone else's project, run, job, or key is always a 404, and the API refuses a browser session without a key
+- **Roles**: what each role can see and do on every page and the API, the groups' exact permissions, and the 403 page
 - **The models' rules**: validators, `clean()`, the database constraints, `save()`, and the signals, including what `bulk_create()` and `update()` skip
 - **Both data migrations**, run forwards on a test database with `MigrationExecutor`
 - **Query counts**: each list page makes the same number of queries with 2 rows as with 8

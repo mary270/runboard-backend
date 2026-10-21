@@ -39,6 +39,13 @@ class User(AbstractUser):
         """
         return self.display_name or self.username
 
+    @property
+    def role(self):
+        """Researcher, Reviewer or Admin (see accounts/roles.py), or None."""
+        from .roles import role_of
+
+        return role_of(self)
+
 
 def hash_api_key(raw_key):
     """SHA-256 of a key, as hex.

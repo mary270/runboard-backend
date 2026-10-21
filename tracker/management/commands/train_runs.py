@@ -13,6 +13,7 @@ import warnings
 import numpy as np
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 from django.utils.text import slugify
 from sklearn.datasets import load_breast_cancer, load_digits
 from sklearn.exceptions import ConvergenceWarning
@@ -216,13 +217,16 @@ class Command(BaseCommand):
         """
         if not runs:
             return
-        # On SQLite and PostgreSQL, bulk_create() sets the new ids on the objects, which the
-        # tags need.
-        Run.objects.bulk_create(runs)
-        RunTag = Run.tags.through
-        RunTag.objects.bulk_create(
-            RunTag(run_id=run.pk, tag_id=tag.pk)
-            for run, tags in zip(runs, run_tags, strict=True)
-            for tag in tags
-        )
-        Project.refresh_summary(project.pk)
+        # The three writes happen together or not at all. Runs saved without their tags
+        # would never get them: the next train_runs skips runs whose names exist.
+        with transaction.atomic():
+            # On SQLite and PostgreSQL, bulk_create() sets the new ids on the objects, which
+            # the tags need.
+            Run.objects.bulk_create(runs)
+            RunTag = Run.tags.through
+            RunTag.objects.bulk_create(
+                RunTag(run_id=run.pk, tag_id=tag.pk)
+                for run, tags in zip(runs, run_tags, strict=True)
+                for tag in tags
+            )
+            Project.refresh_summary(project.pk)

@@ -3514,6 +3514,17 @@ class TrainRunsBulkTests(TestCase):
         self.assertEqual(bulk.call_count, 2)
         self.assertEqual([len(call.args[0]) for call in bulk.call_args_list], [2, 2])
 
+    def test_runs_are_not_saved_without_their_tags(self):
+        with (
+            patch.object(
+                Run.tags.through.objects, 'bulk_create', side_effect=RuntimeError('database gone')
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.train()
+
+        self.assertFalse(Run.objects.exists())
+
     def test_the_summaries_are_right_although_bulk_create_sends_no_signals(self):
         self.train()
 

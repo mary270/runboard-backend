@@ -65,11 +65,18 @@ class Dataset(models.Model):
         return reverse('tracker:dataset_detail', args=[self.slug])
 
     def _unique_slug(self):
-        """slugify(name), or slugify(name)-2, -3 and so on if that slug is already taken."""
-        base = slugify(self.name) or 'dataset'
+        """slugify(name), or slugify(name)-2, -3 and so on if that slug is already taken.
+
+        The name can be longer than the slug field allows (100 against 50 characters), so
+        the slug is cut to fit, leaving room for the -N suffix. Otherwise it would save,
+        and then full_clean() and the admin would refuse the dataset.
+        """
+        max_length = self._meta.get_field('slug').max_length
+        base = (slugify(self.name) or 'dataset')[:max_length].strip('-')
         slug, number = base, 2
         while Dataset.objects.filter(slug=slug).exclude(pk=self.pk).exists():
-            slug = f'{base}-{number}'
+            suffix = f'-{number}'
+            slug = base[: max_length - len(suffix)].strip('-') + suffix
             number += 1
         return slug
 

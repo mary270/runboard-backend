@@ -2068,6 +2068,18 @@ class RunSaveTests(TestCase):
 class DatasetSlugTests(TestCase):
     """Dataset.save() builds the slug from the name when there is none."""
 
+    def test_a_long_name_gives_a_slug_that_fits_and_passes_validation(self):
+        long_name = 'A dataset with a really long descriptive name ' * 2  # 94 characters
+        first = self.make(long_name)
+        second = self.make(long_name)
+
+        for dataset in (first, second):
+            with self.subTest(slug=dataset.slug):
+                self.assertLessEqual(len(dataset.slug), 50)
+                dataset.full_clean()
+        self.assertNotEqual(first.slug, second.slug)
+        self.assertTrue(second.slug.endswith('-2'))
+
     def make(self, name, slug='', **overrides):
         values = {
             'name': name,

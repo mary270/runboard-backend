@@ -3,7 +3,7 @@ from django.contrib.auth.forms import AuthenticationForm, UserCreationForm
 
 from config.forms import TailwindFormMixin
 
-from .models import User
+from .models import ApiKey, User
 
 
 class LoginForm(TailwindFormMixin, AuthenticationForm):
@@ -37,3 +37,9 @@ class ProfileForm(TailwindFormMixin, forms.ModelForm):
         help_texts = {
             'display_name': 'Shown in the header instead of your username.',
         }
+
+
+class ApiKeyForm(TailwindFormMixin, forms.ModelForm):
+    class Meta:
+        model = ApiKey
+        fields = ['name']

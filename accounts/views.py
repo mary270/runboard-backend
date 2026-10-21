@@ -3,15 +3,18 @@ from django.contrib.auth import login
 from django.contrib.auth import views as auth_views
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.messages.views import SuccessMessageMixin
-from django.shortcuts import redirect
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse_lazy
+from django.utils.decorators import method_decorator
 from django.utils.http import url_has_allowed_host_and_scheme
-from django.views.generic import CreateView, DetailView, UpdateView
+from django.views import View
+from django.views.decorators.cache import never_cache
+from django.views.generic import CreateView, DetailView, FormView, UpdateView
 
 from tracker.models import Run
 
-from .forms import LoginForm, ProfileForm, SignUpForm
-from .models import User
+from .forms import ApiKeyForm, LoginForm, ProfileForm, SignUpForm
+from .models import ApiKey, User
 
 
 class LoginView(SuccessMessageMixin, auth_views.LoginView):
@@ -100,6 +103,8 @@ class ProfileView(LoginRequiredMixin, DetailView):
         context['project_count'] = self.request.user.projects.count()
         context['run_count'] = runs.count()
         context['best_run'] = runs.first()  # Run is ordered best accuracy first
+        context['api_keys'] = self.request.user.api_keys.all()
+        context['api_key_form'] = ApiKeyForm()
         return context
 
 
@@ -111,3 +116,33 @@ class ProfileUpdateView(LoginRequiredMixin, SuccessMessageMixin, UpdateView):
 
     def get_object(self, queryset=None):
         return self.request.user
+
+
+# never_cache: the page with the new key must not be kept by the browser or a proxy.
+@method_decorator(never_cache, name='dispatch')
+class ApiKeyCreateView(LoginRequiredMixin, FormView):
+    """Create an API key and show it once.
+
+    The page is rendered straight from the POST, not after a redirect, so the key is never
+    stored anywhere: not in the database, the session, or a message.
+    """
+
+    form_class = ApiKeyForm
+    template_name = 'accounts/api_key_form.html'
+
+    def form_valid(self, form):
+        api_key, raw_key = ApiKey.generate(self.request.user, form.cleaned_data['name'])
+        context = {'api_key': api_key, 'raw_key': raw_key}
+        return render(self.request, 'accounts/api_key_created.html', context)
+
+
+class ApiKeyRevokeView(LoginRequiredMixin, View):
+    """Revoke one of the user's own keys. POST only, because it changes data."""
+
+    http_method_names = ['post']
+
+    def post(self, request, pk):
+        api_key = get_object_or_404(request.user.api_keys, pk=pk, revoked_at__isnull=True)
+        api_key.revoke()
+        messages.success(request, f'The key "{api_key.name}" was revoked.')
+        return redirect('accounts:profile')

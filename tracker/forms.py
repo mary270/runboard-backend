@@ -10,7 +10,7 @@ from django.core.exceptions import ValidationError
 
 from config.forms import TailwindFormMixin
 
-from .models import Dataset, Optimizer, Project, Run
+from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
 
 
 class RunFilterForm(TailwindFormMixin, forms.Form):
@@ -89,3 +89,17 @@ class RunForm(TailwindFormMixin, forms.ModelForm):
         super().__init__(*args, **kwargs)
         # Only offer the projects that belong to this user.
         self.fields['project'].queryset = Project.objects.for_user(user)
+
+
+class RunApiForm(RunForm):
+    """RunForm for the API: the project, the model, and the tags are given by name.
+
+    A script knows "Digits baseline" and "MLP 64", not their ids. to_field_name makes a
+    choice field look rows up by that column instead of by id.
+    """
+
+    project = forms.ModelChoiceField(queryset=Project.objects.none(), to_field_name='name')
+    ml_model = forms.ModelChoiceField(queryset=MLModel.objects.all(), to_field_name='name')
+    tags = forms.ModelMultipleChoiceField(
+        queryset=Tag.objects.all(), to_field_name='name', required=False
+    )

@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views
+from . import api, views
 
 # The namespace for these URL names. Templates and views refer to them as
 # "tracker:home", "tracker:dataset_detail", and so on.
@@ -25,4 +25,5 @@ urlpatterns = [
     path('runs/<int:pk>/edit/', views.RunUpdateView.as_view(), name='run_update'),
     path('runs/<int:pk>/delete/', views.RunDeleteView.as_view(), name='run_delete'),
     path('health/', views.HealthView.as_view(), name='health'),
+    path('api/runs/', api.runs_api, name='api_runs'),
 ]

@@ -88,7 +88,8 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 
 ```
 config/        The Django project: settings, root URLs, WSGI and ASGI entry points
-accounts/      App for users: the custom user model, and the login, logout, and sign-up pages
+accounts/      App for users: the custom user model, the login, logout, and sign-up pages,
+               API keys, and the API key middleware (accounts/middleware.py)
 tracker/       App for the tracker itself: models, pages, and the training command
   models.py            Dataset, MLModel, Project, Tag, and Run tables
   managers.py          Custom managers and QuerySets (Run.objects.for_user(), top(), ...)
@@ -96,10 +97,12 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   exceptions.py        RunBoard's own exceptions
   decorators.py        View decorators (server_timing, redirect_on)
   comparison.py        Comparing two runs side by side
+  api.py               The JSON API for scripts (/api/runs/)
   management/commands/train_runs.py   Trains real networks and saves the results
   templates/tracker/   The app's page templates and partials
 templates/     Project-wide templates: base layout, navigation, 404 page, and the form field partial
 static/        Project-wide static files (favicon), and vendor/ for third-party files
+scripts/       post_run.py: trains a network and sends the result with an API key
 manage.py      Command-line tool for every Django command
 ```
 
@@ -187,6 +190,12 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | Built-in view decorators: `@login_required`, `@require_GET`, and their order | `run_compare` in `tracker/views.py` |
 | Writing decorators with `functools.wraps`, with and without arguments | `tracker/decorators.py` |
 | `method_decorator` to put a function decorator on a class-based view | `RunListView` in `tracker/views.py` |
+| Custom middleware: a class with `get_response` and `__call__`, and its place in `MIDDLEWARE` | `accounts/middleware.py`, `config/settings.py` |
+| API key authentication: a hashed key, `Authorization: Bearer`, a 401 with `WWW-Authenticate` | `ApiKey` in `accounts/models.py`, `accounts/middleware.py` |
+| A JSON view with `csrf_exempt`, `require_http_methods`, and a ModelForm for validation | `tracker/api.py`, `RunApiForm` in `tracker/forms.py` |
+| Choice fields that look rows up by name (`to_field_name`) | `RunApiForm` in `tracker/forms.py` |
+| Showing a secret once: rendering from the POST, and `never_cache` | `ApiKeyCreateView` in `accounts/views.py` |
+| `LiveServerTestCase`: a test against a real running server | `PostRunScriptLiveServerTests` in `tracker/tests.py` |
 
 ### Pages so far
 
@@ -212,6 +221,9 @@ _A full table mapping each topic to its files is added in the final docs PR._
 | `/accounts/signup/` | `SignUpView` (`CreateView`) | Create an account |
 | `/accounts/profile/` | `ProfileView` (`DetailView`) | Your profile, with your project and run counts. Needs login |
 | `/accounts/profile/edit/` | `ProfileUpdateView` (`UpdateView`) | Edit your display name, institution, and bio. Needs login |
+| `/accounts/api-keys/new/` | `ApiKeyCreateView` (`FormView`) | Create an API key and see it once. Needs login |
+| `/accounts/api-keys/<id>/revoke/` | `ApiKeyRevokeView` (`View`) | Revoke one of your keys (POST only). Needs login |
+| `/api/runs/` | `runs_api` (function view) | GET your runs as JSON, POST a new run. Needs an API key, not a login |
 | `/admin/` | Django admin | Admin site |
 
 ### Why the custom user model is in the first PR
@@ -428,6 +440,44 @@ With `DEBUG` on, Django shows its yellow debug page instead of 400.html and 500.
 - Both use `functools.wraps`, which copies the view's name and docstring onto the wrapper.
 - Order matters. Decorators wrap from the bottom up, so the top one runs first. `@login_required` is on top, so a visitor is sent to log in before anything else is checked.
 - A function decorator can't go straight on a class. `@method_decorator(server_timing, name='dispatch')` adapts it, and puts it around `dispatch()`, which every request to `RunListView` goes through.
+
+### Middleware and API keys
+
+**Middleware** is code that every request passes through on its way to a view, and every response on its way back. The classes in `MIDDLEWARE` wrap each other like layers: the first one sees the request first and the response last. Django's own middleware handles sessions, CSRF, and the logged-in user. A middleware class gets the next layer (`get_response`) once when the server starts, and is then called once per request.
+
+**Why a custom one.** A browser logs in with a form and keeps a session cookie. A training script can't do that, so it sends a key with every request instead: `Authorization: Bearer rb_...`. `ApiKeyAuthenticationMiddleware` comes right after Django's `AuthenticationMiddleware`, which sets `request.user` from the session first:
+
+| The request has | What the middleware does |
+|---|---|
+| No `Authorization` header, or another scheme | Nothing. Browsers keep using the session |
+| A valid key | Sets `request.user` to the key's user and `request.api_key` to the key, and records when the key was last used |
+| A wrong or revoked key | Answers 401 straight away. The view never runs, and the request does not fall back to a session |
+
+Keys only count under `/api/`. Everywhere else the header is ignored, so a key is only good for the API. Otherwise someone holding a leaked key could open the profile page and create a fresh key, and revoking the leaked one would no longer lock them out (CSRF protection doesn't help here, because the attacker controls the client and can read the form's token).
+
+**The keys.** Each user creates keys on their profile page. A key is `rb_` and 32 random bytes. Only its SHA-256 hash is stored, like a password, so a leaked database can't be used to log in. The key itself is shown once, on the page rendered straight from the POST, with `never_cache`. It is never in a redirect, the session, or a message. A password needs a slow hash because people choose guessable ones. A random key can't be guessed, and a fast hash matters here because it runs on every request. The first 10 characters are stored too, so you can tell your keys apart, and a key can be revoked.
+
+**The API.** `/api/runs/` returns your runs as JSON (GET) and adds one (POST). It validates the JSON with `RunApiForm`, the "add a run" form with the project, the model, and the tags given by name (`to_field_name`). So the API follows exactly the same rules as the page, including the model's `clean()`, and the errors come back per field with a 400.
+
+The API view is `csrf_exempt`, because a script has no CSRF token. That is only safe because `@api_key_required` refuses requests that come with just a session cookie: otherwise another website could make your browser post runs as you.
+
+**The script.** `scripts/post_run.py` is what a training script on another computer would do. It doesn't import Django. It trains a scikit-learn network with the same data split as `train_runs`, then sends the result with `urllib`:
+
+The key goes in an environment variable, never in the code. The command depends on the terminal:
+
+| Terminal | Command |
+|---|---|
+| PowerShell (the prompt starts with `PS`) | `$env:RUNBOARD_API_KEY="rb_..."` |
+| Command Prompt | `set RUNBOARD_API_KEY=rb_...` |
+| macOS or Linux | `export RUNBOARD_API_KEY=rb_...` |
+
+In PowerShell, `set` is a different command, so the script wouldn't see the key. The variable lasts until the terminal is closed. Then:
+
+```bash
+python scripts/post_run.py --project "Digits baseline" --dataset digits --hidden 64 --optimizer adam --lr 0.005
+```
+
+The project has to be one of yours, and the model (`MLP 64` for `--hidden 64`) has to exist already. If RunBoard refuses the run, the script prints its errors. A `LiveServerTestCase` runs the script against a real server in the tests.
 
 ## The database
 

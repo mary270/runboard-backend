@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import TOP_ACCURACY, Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun
+from .models import Dataset, ImageDataset, MLModel, Project, Run, Tag, TopRun
 
 
 @admin.register(Dataset)
@@ -59,10 +59,11 @@ class RunAdmin(admin.ModelAdmin):
 
 @admin.register(TopRun)
 class TopRunAdmin(RunAdmin):
-    """A second admin section over the same table, through the TopRun proxy model."""
+    """A second admin section over the same table, through the TopRun proxy model.
 
-    def get_queryset(self, request):
-        return super().get_queryset(request).filter(accuracy__gte=TOP_ACCURACY)
+    It lists only the top runs because the admin starts from the model's default manager,
+    and TopRun's manager (TopRunManager) already leaves the other runs out.
+    """
 
     def has_add_permission(self, request):
         # A proxy is another view of existing runs. New runs are added as ordinary runs.

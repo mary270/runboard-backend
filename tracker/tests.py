@@ -12,6 +12,7 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.auth.models import AnonymousUser
 from django.contrib.staticfiles import finders
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
@@ -28,6 +29,7 @@ from django.utils import timezone
 from . import signals, views
 from .forms import ProjectForm, RunFilterForm, RunForm
 from .management.commands import train_runs
+from .managers import ProjectQuerySet, RunManager, RunQuerySet, TopRunManager
 from .models import (
     TOP_ACCURACY,
     Dataset,
@@ -896,6 +898,16 @@ class RunListViewTests(LoggedInTestCase):
         self.assertEqual(len(names), 12)
         self.assertContains(response, 'Select a valid choice')
 
+    def test_the_top_filter_still_applies_when_the_optimizer_is_invalid(self):
+        make_run(self.project, name='top-run', accuracy=99.0)
+
+        response = self.client.get(
+            reverse('tracker:run_list'), {'top': 'on', 'optimizer': 'rmsprop'}
+        )
+
+        self.assertEqual([run.name for run in response.context['runs']], ['top-run'])
+        self.assertContains(response, 'Select a valid choice')
+
     def test_a_valid_optimizer_still_applies_when_the_dataset_is_invalid(self):
         make_run(self.project, name='sgd-run', optimizer=Optimizer.SGD)
 
@@ -994,6 +1006,13 @@ class RunFilterFormTests(TestCase):
 
         self.assertFalse(form.is_valid())
         self.assertEqual(set(form.errors), {'dataset', 'optimizer'})
+
+    def test_the_top_box_is_optional(self):
+        self.assertFalse(RunFilterForm({}).fields['top'].required)
+        form = RunFilterForm({'top': 'on'})
+
+        self.assertTrue(form.is_valid())
+        self.assertTrue(form.cleaned_data['top'])
 
     def test_the_optimizer_choices_start_with_an_all_option(self):
         choices = RunFilterForm().fields['optimizer'].choices
@@ -1668,10 +1687,10 @@ class ProxyModelTests(TestCase):
         self.assertTrue(TopRun._meta.proxy)
         self.assertEqual(TopRun._meta.db_table, Run._meta.db_table)
 
-    def test_a_proxy_sees_the_same_rows(self):
-        self.assertEqual(TopRun.objects.count(), Run.objects.count())
+    def test_a_proxy_reads_the_same_rows_through_its_base_manager(self):
+        # _base_manager is a plain Manager with no filtering, so it sees the whole table.
         self.assertEqual(
-            {run.pk for run in TopRun.objects.all()}, {run.pk for run in Run.objects.all()}
+            {run.pk for run in TopRun._base_manager.all()}, {run.pk for run in Run.objects.all()}
         )
 
     def test_a_proxy_object_is_a_run(self):
@@ -1683,7 +1702,7 @@ class ProxyModelTests(TestCase):
     def test_a_proxy_can_have_its_own_default_ordering(self):
         # Run orders by accuracy then name. TopRun orders by accuracy, then fewest epochs.
         self.assertEqual([run.name for run in Run.objects.all()], ['top', 'top-faster', 'near'])
-        self.assertEqual([run.name for run in TopRun.objects.all()], ['top-faster', 'top', 'near'])
+        self.assertEqual([run.name for run in TopRun.objects.all()], ['top-faster', 'top'])
 
     def test_is_top_uses_the_threshold(self):
         self.assertTrue(self.top.is_top)
@@ -2532,3 +2551,166 @@ class ProjectSummaryMigrationTests(TransactionTestCase):
         self.assertEqual((filled.run_count, filled.best_accuracy), (2, 97.5))
         untouched = Project.objects.get(pk=empty.pk)
         self.assertEqual((untouched.run_count, untouched.best_accuracy), (0, None))
+
+
+class RunQuerySetTests(TestCase):
+    """Custom QuerySet methods: named filters that chain with each other and with filter()."""
+
+    def setUp(self):
+        self.maryam = User.objects.create_user(username='maryam')
+        self.other = User.objects.create_user(username='other')
+        self.digits = make_dataset()
+        self.cancer = make_dataset(slug='breast-cancer', name='Breast cancer', samples=569)
+        self.mine = make_project(owner=self.maryam, dataset=self.digits)
+        self.mine_cancer = make_project(owner=self.maryam, dataset=self.cancer, name='Cancer')
+        self.theirs = make_project(owner=self.other, dataset=self.digits)
+        make_run(self.mine, name='my-top', accuracy=99.0)
+        make_run(self.mine, name='my-exact', accuracy=TOP_ACCURACY)
+        make_run(self.mine, name='my-low', accuracy=90.0)
+        make_run(self.mine_cancer, name='my-cancer', accuracy=97.0)
+        make_run(self.theirs, name='their-top', accuracy=99.5)
+
+    def names(self, queryset):
+        return sorted(run.name for run in queryset)
+
+    def test_run_objects_is_a_run_manager_that_returns_run_querysets(self):
+        self.assertIsInstance(Run.objects, RunManager)
+        self.assertIsInstance(Run.objects.all(), RunQuerySet)
+        self.assertIs(Run._default_manager, Run.objects)
+
+    def test_for_user_returns_only_runs_in_the_users_projects(self):
+        self.assertEqual(
+            self.names(Run.objects.for_user(self.maryam)),
+            ['my-cancer', 'my-exact', 'my-low', 'my-top'],
+        )
+        self.assertEqual(self.names(Run.objects.for_user(self.other)), ['their-top'])
+
+    def test_for_user_returns_nothing_for_a_visitor_and_runs_no_query(self):
+        with self.assertNumQueries(0):
+            self.assertEqual(list(Run.objects.for_user(AnonymousUser())), [])
+
+    def test_top_includes_the_threshold_itself(self):
+        self.assertEqual(self.names(Run.objects.top()), ['my-exact', 'my-top', 'their-top'])
+
+    def test_on_dataset_follows_the_project_to_its_dataset(self):
+        self.assertEqual(self.names(Run.objects.on_dataset(self.cancer)), ['my-cancer'])
+
+    def test_the_methods_chain_in_any_order(self):
+        expected = ['my-exact', 'my-top']
+
+        self.assertEqual(self.names(Run.objects.for_user(self.maryam).top()), expected)
+        self.assertEqual(self.names(Run.objects.top().for_user(self.maryam)), expected)
+        self.assertEqual(
+            self.names(Run.objects.for_user(self.maryam).top().on_dataset(self.digits)), expected
+        )
+
+    def test_the_methods_chain_after_django_methods_too(self):
+        queryset = Run.objects.filter(optimizer=Optimizer.ADAM).exclude(name='my-top').top()
+
+        self.assertEqual(self.names(queryset), ['my-exact', 'their-top'])
+
+    def test_a_chain_is_still_one_query(self):
+        with self.assertNumQueries(1):
+            list(Run.objects.for_user(self.maryam).top().on_dataset(self.digits))
+
+    def test_related_managers_have_the_methods_too(self):
+        # project.runs is built from Run's default manager, so it is a RunManager as well.
+        self.assertEqual(self.names(self.mine.runs.top()), ['my-exact', 'my-top'])
+        self.assertEqual(self.names(self.mine_cancer.runs.top()), [])
+
+    def test_the_methods_keep_the_default_ordering(self):
+        self.assertEqual(
+            [run.name for run in Run.objects.for_user(self.maryam).top()], ['my-top', 'my-exact']
+        )
+
+
+class ProjectQuerySetTests(TestCase):
+    def setUp(self):
+        self.maryam = User.objects.create_user(username='maryam')
+        self.other = User.objects.create_user(username='other')
+        dataset = make_dataset()
+        make_project(owner=self.maryam, dataset=dataset, name='Mine')
+        make_project(owner=self.other, dataset=dataset, name='Theirs')
+
+    def test_as_manager_gives_the_manager_the_queryset_methods(self):
+        self.assertIsInstance(Project.objects.all(), ProjectQuerySet)
+        self.assertEqual(
+            [project.name for project in Project.objects.for_user(self.maryam)], ['Mine']
+        )
+
+    def test_a_visitor_has_no_projects(self):
+        self.assertFalse(Project.objects.for_user(AnonymousUser()).exists())
+
+    def test_the_users_related_manager_and_for_user_agree(self):
+        self.assertEqual(
+            list(Project.objects.for_user(self.maryam)), list(self.maryam.projects.all())
+        )
+
+
+class TopRunManagerTests(TestCase):
+    """A manager that overrides get_queryset() changes every query made through it."""
+
+    def setUp(self):
+        project = make_project()
+        self.top = make_run(project, name='top', accuracy=99.0)
+        self.low = make_run(project, name='low', accuracy=90.0)
+
+    def test_toprun_objects_is_the_filtering_manager(self):
+        self.assertIsInstance(TopRun.objects, TopRunManager)
+        self.assertIs(TopRun._default_manager, TopRun.objects)
+
+    def test_all_count_and_filter_only_see_top_runs(self):
+        self.assertEqual([run.name for run in TopRun.objects.all()], ['top'])
+        self.assertEqual(TopRun.objects.count(), 1)
+        self.assertFalse(TopRun.objects.filter(name='low').exists())
+
+    def test_get_cannot_find_a_run_below_the_threshold(self):
+        with self.assertRaises(TopRun.DoesNotExist):
+            TopRun.objects.get(pk=self.low.pk)
+        self.assertEqual(TopRun.objects.get(pk=self.top.pk).name, 'top')
+
+    def test_it_still_has_the_queryset_methods(self):
+        # TopRunManager is a RunManager, so for_user() and the rest still chain.
+        self.assertEqual(
+            [run.name for run in TopRun.objects.for_user(self.top.project.owner)], ['top']
+        )
+
+    def test_the_run_manager_is_not_affected(self):
+        self.assertEqual(Run.objects.count(), 2)
+
+    def test_a_run_that_improves_appears_through_the_manager(self):
+        self.low.accuracy = 98.5
+        self.low.save()
+
+        self.assertEqual(TopRun.objects.count(), 2)
+
+
+class RunListTopFilterTests(LoggedInTestCase):
+    def setUp(self):
+        super().setUp()
+        project = make_project(owner=self.owner)
+        make_run(project, name='top-run', accuracy=99.0)
+        make_run(project, name='ordinary-run', accuracy=90.0)
+
+    def test_the_top_box_shows_only_top_runs(self):
+        response = self.client.get(reverse('tracker:run_list'), {'top': 'on'})
+
+        self.assertEqual([run.name for run in response.context['runs']], ['top-run'])
+        self.assertContains(response, '1 run')
+
+    def test_without_the_box_every_run_is_listed(self):
+        response = self.client.get(reverse('tracker:run_list'))
+
+        self.assertEqual(len(response.context['runs']), 2)
+
+    def test_the_box_shows_the_threshold_and_stays_ticked(self):
+        response = self.client.get(reverse('tracker:run_list'), {'top': 'on'})
+
+        self.assertContains(response, 'Only top runs (98% or more)')
+        self.assertContains(response, 'id="id_top" checked')
+
+    def test_the_box_combines_with_the_other_filters(self):
+        response = self.client.get(reverse('tracker:run_list'), {'top': 'on', 'optimizer': 'sgd'})
+
+        self.assertEqual(list(response.context['runs']), [])
+        self.assertContains(response, 'No runs match these filters.')

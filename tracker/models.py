@@ -19,6 +19,7 @@ from django.db.models import Q
 from django.urls import reverse
 from django.utils.text import slugify
 
+from .managers import TOP_ACCURACY, ProjectQuerySet, RunManager, TopRunManager
 from .validators import validate_learning_rate, validate_run_name
 
 
@@ -187,6 +188,9 @@ class Project(TimeStampedModel):
     run_count = models.PositiveIntegerField(default=0, editable=False)
     best_accuracy = models.FloatField(null=True, blank=True, editable=False)
 
+    # as_manager() turns the QuerySet into a manager, so Project.objects.for_user(user) works.
+    objects = ProjectQuerySet.as_manager()
+
     class Meta:
         ordering = ['name']
         constraints = [
@@ -242,10 +246,6 @@ class Optimizer(models.TextChoices):
     ADAM = 'adam', 'Adam'
 
 
-# A run counts as a top run at or above this test accuracy (percent).
-TOP_ACCURACY = 98.0
-
-
 class Run(TimeStampedModel):
     """One training run: the settings used and the results measured."""
 
@@ -266,6 +266,10 @@ class Run(TimeStampedModel):
     # For text, Django stores an empty string rather than NULL, so only blank=True.
     notes = models.TextField(blank=True)
     tags = models.ManyToManyField(Tag, blank=True, related_name='runs')
+
+    # The first manager on a model is its default manager. Related managers such as
+    # project.runs are built from it, so they have for_user(), top(), and on_dataset() too.
+    objects = RunManager()
 
     class Meta:
         ordering = ['-accuracy', 'name']
@@ -348,7 +352,12 @@ class TopRun(Run):
     proxy = True means no new table. A proxy can have its own default ordering, methods,
     and admin page. Here the admin lists only the top runs, ranked by accuracy and then by
     fewest epochs, which is not how Run orders its rows.
+
+    Its manager starts from the top runs only, so TopRun.objects lists only them, and the
+    admin, which uses the default manager, does too.
     """
+
+    objects = TopRunManager()
 
     class Meta:
         proxy = True

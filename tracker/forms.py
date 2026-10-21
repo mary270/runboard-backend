@@ -16,8 +16,8 @@ from .models import Dataset, Optimizer, Project, Run
 class RunFilterForm(TailwindFormMixin, forms.Form):
     """A plain Form: it is not tied to a model and never saves anything.
 
-    It checks the ?dataset= and ?optimizer= values from the address, and remembers which
-    choices are selected.
+    It checks the ?dataset=, ?optimizer= and ?top= values from the address, and remembers
+    which choices are selected.
     """
 
     dataset = forms.ModelChoiceField(
@@ -30,6 +30,7 @@ class RunFilterForm(TailwindFormMixin, forms.Form):
         choices=[('', 'All optimizers'), *Optimizer.choices],
         required=False,
     )
+    top = forms.BooleanField(required=False, label='Only top runs')
 
 
 class ProjectForm(TailwindFormMixin, forms.ModelForm):
@@ -87,4 +88,4 @@ class RunForm(TailwindFormMixin, forms.ModelForm):
     def __init__(self, *args, user, **kwargs):
         super().__init__(*args, **kwargs)
         # Only offer the projects that belong to this user.
-        self.fields['project'].queryset = Project.objects.filter(owner=user)
+        self.fields['project'].queryset = Project.objects.for_user(user)

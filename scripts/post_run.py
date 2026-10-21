@@ -93,8 +93,13 @@ def post_run(url, api_key, payload):
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
-        # 4xx and 5xx answers arrive as an exception, but they still have a JSON body.
-        return error.code, json.loads(error.read() or b'{}')
+        # 4xx and 5xx answers arrive as an exception. RunBoard's API answers in JSON, but a
+        # wrong --url (a 404 page), a server error (500.html), or a proxy answers in HTML.
+        body = error.read()
+        try:
+            return error.code, json.loads(body or b'{}')
+        except json.JSONDecodeError:
+            return error.code, {'error': body.decode(errors='replace').strip()[:500]}
 
 
 def parse_args(argv):

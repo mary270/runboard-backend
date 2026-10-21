@@ -1,6 +1,8 @@
 """A small JSON API for scripts, authenticated with an API key.
 
-    GET  /api/runs/   the runs the key's user can see (everyone's for a Reviewer or Admin)
+    GET  /api/runs/   the runs the key's user can see (everyone's for a Reviewer or Admin), best
+                      first, at most RUN_LIST_LIMIT of them. The answer says so:
+                      {"runs": [...], "limit": 100, "truncated": true}
     POST /api/runs/   add a run (a JSON body, checked by the same rules as the form). It
                       needs the add_run permission, so a Reviewer's key gets a 403
 
@@ -56,12 +58,20 @@ def runs_api(request):
         return JsonResponse({'error': f'Your role does not allow this ({needed}).'}, status=403)
 
     if request.method == 'GET':
-        runs = (
+        # One row past the limit shows whether there are more, without a COUNT query.
+        runs = list(
             Run.objects.visible_to(request.user)
             .select_related('project__dataset', 'ml_model')
-            .prefetch_related('tags')[:RUN_LIST_LIMIT]
+            .prefetch_related('tags')[: RUN_LIST_LIMIT + 1]
         )
-        return JsonResponse({'runs': [run_to_dict(run, request) for run in runs]})
+        truncated = len(runs) > RUN_LIST_LIMIT
+        return JsonResponse(
+            {
+                'runs': [run_to_dict(run, request) for run in runs[:RUN_LIST_LIMIT]],
+                'limit': RUN_LIST_LIMIT,
+                'truncated': truncated,
+            }
+        )
 
     try:
         data = json.loads(request.body)

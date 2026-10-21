@@ -244,7 +244,7 @@ Each topic also has its own section below, under "Django concepts used", with th
 | Template engine: `render()` with a context, `{{ variables }}`, `{% for %}` / `{% empty %}`, `{% if %}`, filters | `tracker/templates/tracker/` |
 | Template inheritance: `{% extends %}`, `{% block %}`, `{{ block.super }}` | `templates/base.html` and every page template |
 | Partials with `{% include %}` | `templates/_nav.html`, `tracker/templates/tracker/_dataset_card.html` |
-| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS` | `templates/base.html`, `config/settings.py` |
+| `{% url %}` and `{% static %}` tags, `STATICFILES_DIRS`, `STATIC_ROOT` and `collectstatic` | `templates/base.html`, `config/settings.py` |
 | Highlighting the current page from a value the view puts in the context (`nav_section`) | `templates/_nav.html`, `NavSectionMixin` |
 | Custom 404 page | `templates/404.html` |
 | Models: field types, `Meta`, `__str__`, `@property`, `get_absolute_url` | `tracker/models.py` |
@@ -845,7 +845,7 @@ CI runs `python manage.py check --deploy --fail-level WARNING` with production s
 python manage.py test
 ```
 
-There are 498 tests, in `accounts/tests.py`, `accounts/test_roles.py`, `tracker/tests.py`, `tracker/test_robustness.py`, and `tracker/test_end_to_end.py`. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
+The tests are in `accounts/tests.py`, `accounts/test_roles.py`, `tracker/tests.py`, `tracker/test_robustness.py`, and `tracker/test_end_to_end.py`, and `python manage.py test` prints how many ran. They take a few minutes, because some of them really train small networks (with the quick settings). They need nothing running: no Redis, no server, no network.
 
 What they cover, besides each page and form:
 

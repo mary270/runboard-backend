@@ -9,7 +9,10 @@ write the migrations that create the tables.
                       +--trained on--> Dataset
 """
 
+import re
+
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.urls import reverse
@@ -41,6 +44,10 @@ class Dataset(models.Model):
         return self.classes == 2
 
 
+# Whole numbers above 0 (no leading zero), separated by commas: "64" or "128,64".
+HIDDEN_LAYERS_PATTERN = re.compile(r'[1-9][0-9]*(,[1-9][0-9]*)*')
+
+
 class MLModel(models.Model):
     """A neural network shape, for example a single hidden layer of 64 units."""
 
@@ -55,6 +62,20 @@ class MLModel(models.Model):
 
     def __str__(self):
         return self.name
+
+    def clean(self):
+        """hidden_layers must be whole numbers above 0, separated by commas, like "128,64".
+
+        layer_sizes turns them into numbers, so a value such as "wide" or "128,64," would
+        save and then crash training. Forms and the admin call clean() through full_clean(),
+        so such values are refused there, next to the field.
+        """
+        super().clean()
+        if not HIDDEN_LAYERS_PATTERN.fullmatch(self.hidden_layers or ''):
+            raise ValidationError(
+                {'hidden_layers': 'Enter layer sizes above 0 separated by commas, like 128,64.'},
+                code='invalid_hidden_layers',
+            )
 
     @property
     def layer_sizes(self):

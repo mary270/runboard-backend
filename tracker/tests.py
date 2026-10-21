@@ -1,8 +1,12 @@
 import hashlib
 import re
+import tempfile
 from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
 
 from django import forms
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.staticfiles import finders
@@ -11,11 +15,12 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
-from django.test import Client, SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import resolve, reverse
 
 from . import views
 from .forms import ProjectForm, RunFilterForm, RunForm
+from .management.commands import train_runs
 from .models import Dataset, MLModel, Optimizer, Project, Run, Tag
 
 User = get_user_model()
@@ -99,6 +104,20 @@ class UrlTests(SimpleTestCase):
 
     def test_a_non_numeric_primary_key_does_not_match(self):
         self.assertEqual(self.client.get('/runs/abc/').status_code, 404)
+
+
+class HiddenLayersValidationTests(TestCase):
+    def test_bad_layer_sizes_are_refused_before_they_can_crash_training(self):
+        for value in ('wide', '128,64,', '', '0', '128, 64', '-5'):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    MLModel(name='Broken', hidden_layers=value).full_clean()
+                self.assertIn('hidden_layers', caught.exception.message_dict)
+
+    def test_good_layer_sizes_are_accepted(self):
+        for value in ('64', '128,64', '256,128,64'):
+            with self.subTest(value=value):
+                MLModel(name=f'MLP {value}', hidden_layers=value).full_clean()
 
 
 class ModelStrAndPropertyTests(TestCase):
@@ -420,6 +439,18 @@ class BaseLayoutTests(TestCase):
             with self.subTest(source=source):
                 self.assertTrue(source.startswith('/static/'), source)
 
+    def test_collectstatic_gathers_the_files_for_a_real_server(self):
+        with tempfile.TemporaryDirectory() as folder, override_settings(STATIC_ROOT=folder):
+            call_command('collectstatic', interactive=False, verbosity=0)
+            gathered = Path(folder)
+
+            self.assertTrue((gathered / 'favicon.svg').exists())
+            self.assertTrue((gathered / 'vendor' / 'tailwindcss-browser-4.3.3.js').exists())
+
+    def test_static_root_is_set_and_outside_the_source_folders(self):
+        self.assertEqual(settings.STATIC_ROOT, settings.BASE_DIR / 'staticfiles')
+        self.assertNotIn(settings.STATIC_ROOT, settings.STATICFILES_DIRS)
+
     def test_the_vendored_tailwind_file_is_the_published_one(self):
         path = finders.find('vendor/tailwindcss-browser-4.3.3.js')
 
@@ -532,6 +563,22 @@ class TrainRunsCommandTests(TestCase):
     def test_an_unknown_user_is_a_command_error(self):
         with self.assertRaisesMessage(CommandError, 'No user called "ghost"'):
             call_command('train_runs', username='ghost', quick=True, stdout=StringIO())
+
+    def test_a_run_and_its_tags_are_saved_together_or_not_at_all(self):
+        original = train_runs.find_or_create
+
+        def tags_fail(model, defaults=None, **lookup):
+            if model is Tag:
+                raise RuntimeError('the database went away')
+            return original(model, defaults, **lookup)
+
+        with (
+            patch.object(train_runs, 'find_or_create', side_effect=tags_fail),
+            self.assertRaises(RuntimeError),
+        ):
+            self.train()
+
+        self.assertFalse(Run.objects.exists())
 
     def test_it_saves_real_datasets_projects_and_runs(self):
         output = self.train()

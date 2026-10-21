@@ -4,9 +4,11 @@ import importlib.util
 import io
 import json
 import re
+import tempfile
 import urllib.error
 from datetime import timedelta
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 from django import forms
@@ -36,9 +38,11 @@ from django.test import (
     SimpleTestCase,
     TestCase,
     TransactionTestCase,
+    override_settings,
 )
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
+from django.utils import timezone
 
 from accounts.models import ApiKey
 
@@ -47,6 +51,7 @@ from .comparison import compare_runs
 from .decorators import redirect_on, server_timing
 from .exceptions import IncompatibleRunsError, InvalidComparisonRequest, RunBoardError
 from .forms import ProjectForm, RunFilterForm, RunForm
+from .management.commands import train_runs
 from .managers import ProjectQuerySet, RunManager, RunQuerySet, TopRunManager
 from .models import (
     TOP_ACCURACY,
@@ -159,6 +164,20 @@ class UrlTests(SimpleTestCase):
 
     def test_a_non_numeric_primary_key_does_not_match(self):
         self.assertEqual(self.client.get('/runs/abc/').status_code, 404)
+
+
+class HiddenLayersValidationTests(TestCase):
+    def test_bad_layer_sizes_are_refused_before_they_can_crash_training(self):
+        for value in ('wide', '128,64,', '', '0', '128, 64', '-5'):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    MLModel(name='Broken', hidden_layers=value).full_clean()
+                self.assertIn('hidden_layers', caught.exception.message_dict)
+
+    def test_good_layer_sizes_are_accepted(self):
+        for value in ('64', '128,64', '256,128,64'):
+            with self.subTest(value=value):
+                MLModel(name=f'MLP {value}', hidden_layers=value).full_clean()
 
 
 class ModelStrAndPropertyTests(TestCase):
@@ -484,6 +503,18 @@ class BaseLayoutTests(TestCase):
             with self.subTest(source=source):
                 self.assertTrue(source.startswith('/static/'), source)
 
+    def test_collectstatic_gathers_the_files_for_a_real_server(self):
+        with tempfile.TemporaryDirectory() as folder, override_settings(STATIC_ROOT=folder):
+            call_command('collectstatic', interactive=False, verbosity=0)
+            gathered = Path(folder)
+
+            self.assertTrue((gathered / 'favicon.svg').exists())
+            self.assertTrue((gathered / 'vendor' / 'tailwindcss-browser-4.3.3.js').exists())
+
+    def test_static_root_is_set_and_outside_the_source_folders(self):
+        self.assertEqual(settings.STATIC_ROOT, settings.BASE_DIR / 'staticfiles')
+        self.assertNotIn(settings.STATIC_ROOT, settings.STATICFILES_DIRS)
+
     def test_the_vendored_tailwind_file_is_the_published_one(self):
         path = finders.find('vendor/tailwindcss-browser-4.3.3.js')
 
@@ -596,6 +627,22 @@ class TrainRunsCommandTests(TestCase):
     def test_an_unknown_user_is_a_command_error(self):
         with self.assertRaisesMessage(CommandError, 'No user called "ghost"'):
             call_command('train_runs', username='ghost', quick=True, stdout=StringIO())
+
+    def test_a_run_and_its_tags_are_saved_together_or_not_at_all(self):
+        original = train_runs.find_or_create
+
+        def tags_fail(model, defaults=None, **lookup):
+            if model is Tag:
+                raise RuntimeError('the database went away')
+            return original(model, defaults, **lookup)
+
+        with (
+            patch.object(train_runs, 'find_or_create', side_effect=tags_fail),
+            self.assertRaises(RuntimeError),
+        ):
+            self.train()
+
+        self.assertFalse(Run.objects.exists())
 
     def test_it_saves_real_datasets_projects_and_runs(self):
         output = self.train()
@@ -1866,6 +1913,39 @@ class DigitsMigrationTests(TransactionTestCase):
             classes=classes,
         )
 
+    def test_existing_projects_and_runs_keep_their_creation_time_as_last_updated(self):
+        old_apps = self.migrate_to([('tracker', '0001_initial')])
+        # The user table is not part of this rollback, so the current model creates the user.
+        owner = User.objects.create_user(username='old-owner')
+        dataset = self.make_plain_dataset(old_apps, 'digits', 10)
+        project = old_apps.get_model('tracker', 'Project').objects.create(
+            owner_id=owner.pk, dataset=dataset, name='Old project'
+        )
+        model = old_apps.get_model('tracker', 'MLModel').objects.create(
+            name='MLP 32', hidden_layers='32'
+        )
+        long_ago = timezone.now() - timedelta(days=30)
+        old_apps.get_model('tracker', 'Run').objects.create(
+            project=project,
+            ml_model=model,
+            name='old-run',
+            optimizer='adam',
+            learning_rate=0.01,
+            batch_size=32,
+            epochs=5,
+            accuracy=90.0,
+        )
+        for name in ('Project', 'Run'):
+            old_apps.get_model('tracker', name).objects.update(created_at=long_ago)
+
+        new_apps = self.migrate_to(self.after)
+
+        for name in ('Project', 'Run'):
+            with self.subTest(model=name):
+                row = new_apps.get_model('tracker', name).objects.get()
+                self.assertEqual(row.updated_at, row.created_at)
+                self.assertEqual(row.created_at, long_ago)
+
     def test_an_existing_digits_dataset_gets_an_8_by_8_image_size(self):
         old_apps = self.migrate_to(self.before)
         self.make_plain_dataset(old_apps, 'digits', 10)
@@ -2111,6 +2191,18 @@ class RunSaveTests(TestCase):
 
 class DatasetSlugTests(TestCase):
     """Dataset.save() builds the slug from the name when there is none."""
+
+    def test_a_long_name_gives_a_slug_that_fits_and_passes_validation(self):
+        long_name = 'A dataset with a really long descriptive name ' * 2  # 94 characters
+        first = self.make(long_name)
+        second = self.make(long_name)
+
+        for dataset in (first, second):
+            with self.subTest(slug=dataset.slug):
+                self.assertLessEqual(len(dataset.slug), 50)
+                dataset.full_clean()
+        self.assertNotEqual(first.slug, second.slug)
+        self.assertTrue(second.slug.endswith('-2'))
 
     def make(self, name, slug='', **overrides):
         values = {

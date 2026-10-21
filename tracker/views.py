@@ -1,18 +1,34 @@
 """Class-based views.
 
 Django ships ready-made view classes for the common jobs: TemplateView shows a template,
-ListView lists rows, DetailView shows one row, RedirectView redirects. A view is
-customised by setting attributes (model, paginate_by) and by overriding methods
-(get_queryset, get_context_data).
+ListView lists rows, DetailView shows one row, CreateView / UpdateView / DeleteView change
+rows through a form. A view is customised by setting attributes (model, paginate_by) and
+by overriding methods (get_queryset, get_context_data, get_initial).
 
 Naming conventions do a lot of the work. For a model called Run, ListView looks for the
-template tracker/run_list.html and DetailView for tracker/run_detail.html.
+template tracker/run_list.html, DetailView for tracker/run_detail.html, CreateView and
+UpdateView for tracker/run_form.html, and DeleteView for tracker/run_confirm_delete.html.
 """
 
-from django.http import JsonResponse
-from django.views import View
-from django.views.generic import DetailView, ListView, RedirectView, TemplateView
+from functools import cached_property
 
+from django.contrib import messages
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.messages.views import SuccessMessageMixin
+from django.http import HttpResponseRedirect, JsonResponse
+from django.urls import reverse_lazy
+from django.views import View
+from django.views.generic import (
+    CreateView,
+    DeleteView,
+    DetailView,
+    ListView,
+    RedirectView,
+    TemplateView,
+    UpdateView,
+)
+
+from .forms import ProjectForm, RunFilterForm, RunForm
 from .models import Dataset, Optimizer, Project, Run
 
 
@@ -135,24 +151,29 @@ class RunListView(ReadOnlyMixin, NavSectionMixin, ListView):
     paginate_by = 10
     nav_section = 'runs'
 
+    @cached_property
+    def filter_form(self):
+        # A plain Form bound to the address. It validates the filters and remembers which
+        # choices are selected. cached_property builds it once per request.
+        return RunFilterForm(self.request.GET)
+
     def get_queryset(self):
         queryset = super().get_queryset()
-        dataset = self.request.GET.get('dataset', '')
-        optimizer = self.request.GET.get('optimizer', '')
-
-        if dataset:
-            queryset = queryset.filter(project__dataset__slug=dataset)
-        # Anything that is not a real optimizer is ignored instead of causing an error.
-        if optimizer in Optimizer.values:
-            queryset = queryset.filter(optimizer=optimizer)
+        # Each filter that passed is applied on its own, and an invalid one shows an error
+        # in the form. is_valid() is False as soon as one field fails, but it still fills
+        # cleaned_data with the fields that passed, so one bad value doesn't switch off the
+        # good ones. A failed field is missing from cleaned_data, hence .get().
+        self.filter_form.is_valid()
+        filters = self.filter_form.cleaned_data
+        if filters.get('dataset'):
+            queryset = queryset.filter(project__dataset=filters['dataset'])
+        if filters.get('optimizer'):
+            queryset = queryset.filter(optimizer=filters['optimizer'])
         return queryset
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['datasets'] = Dataset.objects.all()
-        context['optimizers'] = Optimizer.choices
-        context['selected_dataset'] = self.request.GET.get('dataset', '')
-        context['selected_optimizer'] = self.request.GET.get('optimizer', '')
+        context['filter_form'] = self.filter_form
         # The current filters without the page number, so the page links can keep them.
         params = self.request.GET.copy()
         params.pop('page', None)
@@ -164,3 +185,113 @@ class RunDetailView(ReadOnlyMixin, NavSectionMixin, DetailView):
     model = Run
     context_object_name = 'run'
     nav_section = 'runs'
+
+
+# Starting values for the "add a run" form.
+DEFAULT_RUN_VALUES = {
+    'optimizer': Optimizer.ADAM,
+    'learning_rate': 0.001,
+    'batch_size': 32,
+    'epochs': 30,
+}
+
+
+class OwnRunsMixin:
+    """Only let a user reach their own runs. Someone else's run is a 404."""
+
+    def get_queryset(self):
+        return Run.objects.filter(project__owner=self.request.user)
+
+
+class ProjectCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):
+    """Add a project.
+
+    LoginRequiredMixin is listed first so its login check runs before anything else, and
+    sends anonymous visitors to settings.LOGIN_URL.
+    """
+
+    model = Project
+    form_class = ProjectForm
+    nav_section = 'projects'
+    success_message = 'Project "%(name)s" created.'
+
+    def get_form_kwargs(self):
+        # Hand the logged-in user to the form, which needs it for its duplicate check.
+        kwargs = super().get_form_kwargs()
+        kwargs['user'] = self.request.user
+        return kwargs
+
+    def form_valid(self, form):
+        # The owner is not a field on the form. It is set on the unsaved object here.
+        form.instance.owner = self.request.user
+        return super().form_valid(form)
+
+
+class RunCreateView(LoginRequiredMixin, NavSectionMixin, SuccessMessageMixin, CreateView):
+    """Add a run, with sensible starting values.
+
+    After a successful save, CreateView redirects to the new run's get_absolute_url().
+    """
+
+    model = Run
+    form_class = RunForm
+    nav_section = 'runs'
+    success_message = 'Run "%(name)s" saved.'
+    # Starting values shown before the user types. get_initial() copies this dictionary.
+    initial = DEFAULT_RUN_VALUES
+
+    def get_initial(self):
+        initial = super().get_initial()
+        # /runs/new/?project=3 picks project 3 in the form, but only if it is the user's.
+        project_id = self.request.GET.get('project', '')
+        if project_id.isdigit():
+            owned = Project.objects.filter(pk=project_id, owner=self.request.user)
+            if owned.exists():
+                initial['project'] = int(project_id)
+        return initial
+
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        kwargs['user'] = self.request.user
+        return kwargs
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['has_projects'] = Project.objects.filter(owner=self.request.user).exists()
+        return context
+
+
+class RunUpdateView(
+    LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, SuccessMessageMixin, UpdateView
+):
+    """Edit a run. The form starts filled with the run's own values (its instance)."""
+
+    model = Run
+    form_class = RunForm
+    nav_section = 'runs'
+    success_message = 'Run "%(name)s" updated.'
+
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        kwargs['user'] = self.request.user
+        return kwargs
+
+    def form_valid(self, form):
+        # has_changed() compares the submitted values with the starting ones.
+        if not form.has_changed():
+            messages.info(self.request, 'No changes to save.')
+            return HttpResponseRedirect(self.get_success_url())
+        return super().form_valid(form)
+
+
+class RunDeleteView(LoginRequiredMixin, NavSectionMixin, OwnRunsMixin, DeleteView):
+    """Ask for confirmation on GET, and delete on POST."""
+
+    model = Run
+    context_object_name = 'run'
+    nav_section = 'runs'
+    success_url = reverse_lazy('tracker:run_list')
+
+    def form_valid(self, form):
+        messages.success(self.request, f'Run "{self.object.name}" deleted.')
+        return super().form_valid(form)

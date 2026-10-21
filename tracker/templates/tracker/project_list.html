@@ -3,10 +3,17 @@
 {% block title %}Projects | {{ block.super }}{% endblock %}
 
 {% block content %}
-  <h1 class="text-xl font-semibold sm:text-2xl">Projects</h1>
-  <p class="mt-2 text-slate-600 dark:text-slate-400">
-    A project groups the runs made on one dataset.
-  </p>
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold sm:text-2xl">Projects</h1>
+      <p class="mt-2 text-slate-600 dark:text-slate-400">
+        A project groups the runs made on one dataset.
+      </p>
+    </div>
+    {% if user.is_authenticated %}
+      <a href="{% url 'tracker:project_create' %}" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">New project</a>
+    {% endif %}
+  </div>
 
   <div class="mt-6 grid gap-4 sm:grid-cols-2">
     {% for project in projects %}

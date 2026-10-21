@@ -112,6 +112,14 @@ DATABASES = {
 }
 
 
+# Login
+# Pages that need a logged-in user send visitors here. For now this is Django's own admin
+# login; the authentication PR replaces it with the project's login page.
+# https://docs.djangoproject.com/en/6.1/ref/settings/#login-url
+
+LOGIN_URL = 'admin:login'
+
+
 # Custom user model
 # Set before the first migration, because swapping the user model later is very hard.
 # https://docs.djangoproject.com/en/6.1/topics/auth/customizing/#substituting-a-custom-user-model

@@ -20,6 +20,14 @@
     </header>
 
     <main class="mx-auto w-full max-w-5xl flex-1 px-4 py-6 sm:py-10">
+      {# Messages left by the previous request, such as "Run saved." #}
+      {% if messages %}
+        <ul class="mb-6 space-y-2" aria-live="polite">
+          {% for message in messages %}
+            <li class="rounded-lg px-4 py-3 text-sm {% if message.level_tag == 'success' %}bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200{% elif message.level_tag == 'error' %}bg-red-100 text-red-900 dark:bg-red-950 dark:text-red-200{% else %}bg-indigo-100 text-indigo-900 dark:bg-indigo-950 dark:text-indigo-200{% endif %}">{{ message }}</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
       {% block content %}{% endblock %}
     </main>
 

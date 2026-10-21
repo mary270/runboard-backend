@@ -1,0 +1,47 @@
+{% extends 'base.html' %}
+
+{# CreateView and UpdateView both use this template. `object` only exists when editing. #}
+{% block title %}{% if object %}Edit run{% else %}Add a run{% endif %} | {{ block.super }}{% endblock %}
+
+{% block content %}
+  <a href="{% if object %}{{ object.get_absolute_url }}{% else %}{% url 'tracker:run_list' %}{% endif %}"
+     class="text-sm text-indigo-600 hover:underline dark:text-indigo-400">← Back</a>
+
+  <h1 class="mt-3 text-xl font-semibold sm:text-2xl">
+    {% if object %}Edit {{ object.name }}{% else %}Add a run{% endif %}
+  </h1>
+
+  {% if not has_projects and not object %}
+    <div class="mt-4 rounded-xl border border-dashed border-slate-300 px-6 py-8 text-center text-sm dark:border-slate-700">
+      You need a project before you can add a run.
+      <a href="{% url 'tracker:project_create' %}" class="text-indigo-600 underline dark:text-indigo-400">Create a project</a>
+    </div>
+  {% else %}
+    <form method="post" class="mt-6 max-w-3xl">
+      {# Every POST form needs the CSRF token, or Django answers 403. #}
+      {% csrf_token %}
+
+      {% if form.non_field_errors %}
+        <div class="mb-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300" role="alert">
+          {{ form.non_field_errors }}
+        </div>
+      {% endif %}
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        {% for field in form %}
+          <div {% if field.name == 'notes' or field.name == 'tags' %}class="sm:col-span-2"{% endif %}>
+            {% include 'tracker/_form_field.html' with field=field %}
+          </div>
+        {% endfor %}
+      </div>
+
+      <div class="mt-6 flex gap-3">
+        <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">
+          {% if object %}Save changes{% else %}Add run{% endif %}
+        </button>
+        <a href="{% if object %}{{ object.get_absolute_url }}{% else %}{% url 'tracker:run_list' %}{% endif %}"
+           class="rounded-lg border border-slate-300 px-4 py-2 text-sm hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Cancel</a>
+      </div>
+    </form>
+  {% endif %}
+{% endblock %}

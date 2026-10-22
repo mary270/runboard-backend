@@ -16,6 +16,7 @@ slot has its own counter, which the cache forgets when the slot is over.
 
 import hashlib
 import ipaddress
+import json
 import logging
 import time
 from functools import wraps
@@ -53,12 +54,25 @@ def client_ip(request):
     return request.META.get('REMOTE_ADDR') or 'unknown'
 
 
+def posted_username(request):
+    """The username sent to log in: from the login form, or from the JSON body that the
+    REST API's login gets (request.POST is empty for JSON)."""
+    name = request.POST.get('username')
+    if name is None and request.content_type == 'application/json':
+        try:
+            data = json.loads(request.body or b'{}')
+        except (ValueError, UnicodeDecodeError):
+            return ''
+        name = data.get('username') if isinstance(data, dict) else None
+    return name if isinstance(name, str) else ''
+
+
 def login_account(request):
     """The account being tried: the lower-cased username, hashed for the cache key.
 
     No username means nothing to count.
     """
-    name = request.POST.get('username', '').strip().lower()
+    name = posted_username(request).strip().lower()
     if not name:
         return None
     return 'user-' + hashlib.sha256(name.encode()).hexdigest()[:32]

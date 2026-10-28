@@ -161,6 +161,7 @@ tracker/       App for the tracker itself: models, pages, and the training comma
   tests.py             The tracker's tests
 api/           App for the REST API the React frontend uses (/api/v1/), with Django REST Framework
   serializers.py       Runs, projects, models, and datasets to JSON and back, with the model's rules
+  auth_views.py        Logging in, out, and signing up from React (/api/v1/auth/), with the session
   views.py             The viewsets: what each address lists, shows, adds, changes, or deletes
   permissions.py       The roles applied to the API (RolePermissions, OwnerCanChange)
   authentication.py    API keys for scripts, the session cookie for the browser
@@ -712,6 +713,18 @@ How DRF fits together:
 - **Authentication** (`api/authentication.py`): a script's API key first (checked once, by the middleware), then the session cookie. A write with the session cookie needs the CSRF token, because a browser sends the cookie on its own. A request without a login gets a **401**, which tells the frontend to show the login page.
 - A **router** (`api/urls.py`) builds the addresses from the viewsets.
 
+**Logging in from React** (`api/auth_views.py`). React can't use the login page, which answers with HTML and redirects, so these views do the same in JSON:
+
+| Address | Method | Does |
+|---|---|---|
+| `/api/v1/auth/csrf/` | GET | Sets the `csrftoken` cookie and returns the token. The frontend calls it before its first POST |
+| `/api/v1/auth/login/` | POST `{"username", "password"}` | Logs in and returns the user and a new CSRF token (a login always changes it) |
+| `/api/v1/auth/logout/` | POST | Logs out (204) |
+| `/api/v1/auth/me/` | GET | The user who is logged in: name, role, and what they may do (`add_run`, `view_all_runs`, ...), or a 401 |
+| `/api/v1/auth/signup/` | POST `{"username", "password1", "password2"}` | Creates a Researcher and logs them in (201) |
+
+They reuse everything the pages use: `LoginForm` and `SignUpForm` (so the password rules and the "wrong username or password" message are the same), Django's `login()` and `logout()`, the `user_logged_in` and `user_login_failed` signals, and all four login and sign-up rate limits. The limits read the username from a JSON body too (`posted_username()` in `config/ratelimit.py`). The login is still the **session**: after it, the browser sends the session cookie by itself, and the rest of the API knows who is asking. Every POST needs the CSRF token in the `X-CSRFToken` header, including the login: DRF only checks CSRF for a logged-in user, so the login and sign-up views check it themselves. Without that, another site could log a visitor in to an account the attacker controls (login CSRF).
+
 ### Background training with Celery
 
 Training a network takes from a second to minutes. If the web request did the training, the page would hang until it finished, and a slow job could hit the server's time limit. So the request only **asks** for the training, and a separate process does it:
@@ -831,7 +844,7 @@ The features above work when everything goes right. This part is about when it d
 | `api` | API key | 120 requests a minute | A broken script flooding the API |
 | `api_v1` | API key, else user, else address | 300 requests a minute | Flooding the REST API (`api/throttling.py`, a DRF throttle that reads the same settings and cache) |
 
-Only POSTs count for the login and sign-up pages: looking at the form is free. The limit is checked before the password, so a correct password doesn't get through once the limit is reached. The numbers are in `RATE_LIMITS` in the settings. **Behind a proxy**, every request seems to come from the proxy, so a limit per address would be one shared limit for the whole site, and anyone could lock everyone out. Set `DJANGO_NUM_PROXIES` to the number of proxies in front of the site: each one adds the address it got the request from to `X-Forwarded-For`, and `client_ip()` takes the real client from the entries those trusted proxies wrote, never from the part the client could fake. The cache is `LocMemCache`, which is enough for one server process; several processes would share one count in Redis. The tests switch the limits off (`TESTING` in the settings), and the rate limit tests switch them back on with `override_settings`.
+Only POSTs count for the login and sign-up pages, and for the API's `/api/v1/auth/login/` and `/signup/`, which share the same limits: looking at the form is free. The limit is checked before the password, so a correct password doesn't get through once the limit is reached. The numbers are in `RATE_LIMITS` in the settings. **Behind a proxy**, every request seems to come from the proxy, so a limit per address would be one shared limit for the whole site, and anyone could lock everyone out. Set `DJANGO_NUM_PROXIES` to the number of proxies in front of the site: each one adds the address it got the request from to `X-Forwarded-For`, and `client_ip()` takes the real client from the entries those trusted proxies wrote, never from the part the client could fake. The cache is `LocMemCache`, which is enough for one server process; several processes would share one count in Redis. The tests switch the limits off (`TESTING` in the settings), and the rate limit tests switch them back on with `override_settings`.
 
 ### Logging
 

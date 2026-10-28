@@ -1,8 +1,14 @@
-from django.test import Client, TestCase, override_settings
+import os
+import subprocess
+import sys
+
+from django.conf import settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from accounts.models import User
 from accounts.roles import RESEARCHER, REVIEWER, assign_role
+from accounts.tests import dotenv_setting_names
 from tracker.test_robustness import RateLimitTestCase
 
 PASSWORD = 'a-strong-passphrase'
@@ -252,3 +258,72 @@ class AuthRateLimitTests(RateLimitTestCase):
 
         self.assertEqual(response.status_code, 429)
         self.assertFalse(User.objects.filter(username='second').exists())
+
+
+class FrontendOriginTests(AuthTestCase):
+    """What the CSRF check does with the Origin header a browser sends on every POST."""
+
+    def login_from(self, origin, host='localhost:5173'):
+        # Through Vite's proxy the request keeps the dev server's Host, as a browser sent it.
+        client = Client(enforce_csrf_checks=True, HTTP_HOST=host, HTTP_ORIGIN=origin)
+        token = client.get(reverse('api:auth-csrf')).json()['csrf_token']
+        return client.post(
+            reverse('api:auth-login'),
+            {'username': 'maryam', 'password': PASSWORD},
+            content_type='application/json',
+            HTTP_X_CSRFTOKEN=token,
+        )
+
+    def test_the_vite_dev_server_proxy_needs_no_extra_setting(self):
+        self.assertEqual(self.login_from('http://localhost:5173').status_code, 200)
+
+    def test_another_site_is_refused_even_with_a_valid_token(self):
+        response = self.login_from('http://evil.example')
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('Origin checking failed', response.json()['detail'])
+
+    @override_settings(CSRF_TRUSTED_ORIGINS=['https://runboard.example.com'])
+    def test_a_frontend_on_its_own_site_works_once_it_is_trusted(self):
+        response = self.login_from('https://runboard.example.com', host='localhost:8000')
+
+        self.assertEqual(response.status_code, 200)
+
+
+class TrustedOriginsSettingTests(SimpleTestCase):
+    def read_setting(self, **env):
+        environment = {
+            key: value for key, value in os.environ.items() if not key.startswith('DJANGO_')
+        }
+        for name in dotenv_setting_names():
+            environment[name] = ''  # so the developer's own .env can't fill them in
+        environment.update(DJANGO_DEBUG='true', **env)
+        return subprocess.run(
+            [
+                sys.executable,
+                'manage.py',
+                'shell',
+                '-c',
+                'from django.conf import settings; print(settings.CSRF_TRUSTED_ORIGINS)',
+            ],
+            cwd=settings.BASE_DIR,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def last_line(self, result):
+        # shell prints a line about its automatic imports first.
+        lines = result.stdout.strip().splitlines()
+        return lines[-1] if lines else result.stderr
+
+    def test_it_is_empty_unless_set(self):
+        self.assertEqual(self.last_line(self.read_setting()), '[]')
+
+    def test_it_reads_a_comma_separated_list(self):
+        result = self.read_setting(
+            DJANGO_CSRF_TRUSTED_ORIGINS='https://a.example, https://b.example'
+        )
+
+        self.assertEqual(self.last_line(result), "['https://a.example', 'https://b.example']")

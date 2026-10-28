@@ -72,6 +72,16 @@ ALLOWED_HOSTS = [
     if host.strip()
 ]
 
+# The React frontend. In development, Vite's dev server forwards /api/ to Django (a proxy),
+# so to the browser the page and the API are one site: the session cookie is sent, and the
+# CSRF check sees the same Origin as the Host. Nothing has to be allowed for that.
+# A frontend served from another site (its own domain, or a proxy that rewrites the Host)
+# must be listed here with its scheme, e.g. https://runboard.example.com, or every POST it
+# sends is refused as cross-site.
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in env('DJANGO_CSRF_TRUSTED_ORIGINS', '').split(',') if origin.strip()
+]
+
 
 # Application definition
 

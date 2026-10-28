@@ -722,6 +722,7 @@ The pages also show each run's tags now, which would have added another query pe
 | Address | Methods | Who |
 |---|---|---|
 | `/api/v1/runs/` | GET (list), POST (add) | GET: anyone logged in sees what their role lets them see (`visible_to()`). POST: needs `add_run`, and only into your own projects |
+| `/api/v1/runs/import/` | POST `{"project": 3, "runs": [...]}` | Adds up to 500 runs to one of your own projects (`add_run`). Each run is checked like a single POST; one that breaks a rule is skipped, and the answer lists `created` runs and `skipped` ones with their index and errors. Made with DRF's `@action` on the viewset |
 | `/api/v1/runs/<id>/` | GET, PATCH, PUT, DELETE | Changing or deleting needs `change_run` or `delete_run`, and only the owner of the run's project may do it |
 | `/api/v1/projects/` | GET, POST (add) | GET: your projects, or everyone's for a Reviewer or Admin. POST `{"name", "dataset": "digits"}` makes a new project of your own; it needs `add_project`, so a Reviewer can't. Projects can't be changed or deleted here (405) |
 | `/api/v1/models/`, `/api/v1/datasets/<slug>/` | GET | Anyone logged in |

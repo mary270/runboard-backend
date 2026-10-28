@@ -94,6 +94,28 @@ celery -A config worker --pool=solo --loglevel=info
 
 It expects Redis on `localhost:6379`. Without Redis, put `CELERY_BROKER_URL=filesystem://` in `.env` first (both the server and the worker read it). See [Background training with Celery](#background-training-with-celery).
 
+### Running with the React frontend
+
+The React app ([mary270/runboard](https://github.com/mary270/runboard)) uses this backend through the REST API. Run both, each in its own terminal:
+
+```bash
+# Terminal 1, in runboard-backend
+python manage.py runserver
+
+# Terminal 2, in runboard
+npm run dev
+```
+
+Then open the React app at http://localhost:5173. Vite's dev server forwards every `/api/` request to Django on port 8000 (a proxy). To the browser, the page and the API are then **one site**:
+
+- the session cookie Django sets at login is sent with every API request, with no cross-site cookie settings
+- the CSRF check sees the request's `Origin` (`http://localhost:5173`) match its `Host`, so no extra setting is needed
+- there are no cross-origin (CORS) requests, so no CORS package is needed
+
+This needs the proxy to keep the browser's `Host` header (`changeOrigin: false` in the frontend's `vite.config.js`). Vite's shorthand, `'/api': 'http://127.0.0.1:8000'`, rewrites it to `127.0.0.1:8000`, and Django then refuses every POST with "CSRF Failed: Origin checking failed", because the `Origin` no longer matches the `Host` it sees.
+
+**A frontend on its own site.** If the built React app is served from another domain than the API, add it to `DJANGO_CSRF_TRUSTED_ORIGINS`, with its scheme (`https://runboard.example.com`). Otherwise every POST it sends is refused as cross-site, even with a valid CSRF token.
+
 ### Settings
 
 The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is off, so a server started without its settings shows no debug pages and refuses to start without a real secret key. For local development, copy `.env.example` to `.env` (one of the steps above), which turns `DEBUG` on. The `.env` file is ignored by git.
@@ -103,6 +125,7 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 | `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Required when `DJANGO_DEBUG` is false: the site refuses to start without it | A development-only key, only when `DJANGO_DEBUG` is true |
 | `DJANGO_DEBUG` | `true` shows detailed error pages. Only for development | `false` (`.env.example` sets `true`) |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated host names the site can be served from | `localhost,127.0.0.1` |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | Comma-separated sites, with their scheme, that may send POSTs from another domain (a React app on its own site). Not needed with the Vite dev server | empty |
 | `CELERY_BROKER_URL` | Where Celery's queue is: Redis, RabbitMQ (`amqp://...`), or `filesystem://` | `redis://localhost:6379/0` |
 | `CELERY_TASK_ALWAYS_EAGER` | `true` runs background tasks inside the request, with no worker | `false` |
 | `RUNBOARD_API_KEY` | Read by `scripts/post_run.py`, not by the server: your API key | None |

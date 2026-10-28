@@ -72,6 +72,7 @@ class LoginTests(AuthTestCase):
                 'display_name': 'Maryam',
                 'role': RESEARCHER,
                 'permissions': {
+                    'add_project': True,
                     'add_run': True,
                     'change_run': True,
                     'delete_run': True,
@@ -137,7 +138,13 @@ class MeAndLogoutTests(AuthTestCase):
         self.assertEqual(me['role'], REVIEWER)
         self.assertEqual(
             me['permissions'],
-            {'add_run': False, 'change_run': False, 'delete_run': False, 'view_all_runs': True},
+            {
+                'add_project': False,
+                'add_run': False,
+                'change_run': False,
+                'delete_run': False,
+                'view_all_runs': True,
+            },
         )
 
     def test_logout_ends_the_session(self):

@@ -29,8 +29,11 @@ class MLModelSerializer(serializers.ModelSerializer):
 
 
 class ProjectSerializer(serializers.ModelSerializer):
-    # source= follows relations: project.dataset.slug, project.owner.username.
-    dataset = serializers.CharField(source='dataset.slug', read_only=True)
+    """A project. A new one takes a name and a dataset slug; its owner is whoever creates it."""
+
+    # A slug both ways: "digits" in the answer, and "digits" to choose the dataset.
+    dataset = serializers.SlugRelatedField(slug_field='slug', queryset=Dataset.objects.all())
+    # source= follows a relation: project.owner.username.
     owner = serializers.CharField(source='owner.username', read_only=True)
 
     class Meta:
@@ -45,6 +48,19 @@ class ProjectSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+        # The owner isn't sent, so DRF can't check "one name per owner" itself. validate_name
+        # does, with the same message as the website's form.
+        validators = []
+
+    def validate_name(self, name):
+        user = self.context['request'].user
+        if (
+            Project.objects.filter(owner=user, name=name)
+            .exclude(pk=getattr(self.instance, 'pk', None))
+            .exists()
+        ):
+            raise serializers.ValidationError('You already have a project with this name.')
+        return name
 
 
 class RunSerializer(serializers.ModelSerializer):

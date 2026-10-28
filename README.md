@@ -723,7 +723,7 @@ The pages also show each run's tags now, which would have added another query pe
 |---|---|---|
 | `/api/v1/runs/` | GET (list), POST (add) | GET: anyone logged in sees what their role lets them see (`visible_to()`). POST: needs `add_run`, and only into your own projects |
 | `/api/v1/runs/<id>/` | GET, PATCH, PUT, DELETE | Changing or deleting needs `change_run` or `delete_run`, and only the owner of the run's project may do it |
-| `/api/v1/projects/` | GET | Your projects, or everyone's for a Reviewer or Admin |
+| `/api/v1/projects/` | GET, POST (add) | GET: your projects, or everyone's for a Reviewer or Admin. POST `{"name", "dataset": "digits"}` makes a new project of your own; it needs `add_project`, so a Reviewer can't. Projects can't be changed or deleted here (405) |
 | `/api/v1/models/`, `/api/v1/datasets/<slug>/` | GET | Anyone logged in |
 
 The runs list takes `?project=<id>`, `?dataset=<slug>`, `?optimizer=adam`, and `?top=true`, and comes in pages: `?page=2&page_size=100` (at most 200). Every page has `count`, the total, so a client knows when it has seen everything. Open `/api/v1/` in the browser while logged in to try it: DRF's **browsable API** shows each address as a page with a form.
@@ -743,7 +743,7 @@ How DRF fits together:
 | `/api/v1/auth/csrf/` | GET | Sets the `csrftoken` cookie and returns the token. The frontend calls it before its first POST |
 | `/api/v1/auth/login/` | POST `{"username", "password"}` | Logs in and returns the user and a new CSRF token (a login always changes it) |
 | `/api/v1/auth/logout/` | POST | Logs out (204) |
-| `/api/v1/auth/me/` | GET | The user who is logged in: name, role, and what they may do (`add_run`, `view_all_runs`, ...), or a 401 |
+| `/api/v1/auth/me/` | GET | The user who is logged in: name, role, and what they may do (`add_project`, `add_run`, `view_all_runs`, ...), or a 401 |
 | `/api/v1/auth/signup/` | POST `{"username", "password1", "password2"}` | Creates a Researcher and logs them in (201) |
 
 They reuse everything the pages use: `LoginForm` and `SignUpForm` (so the password rules and the "wrong username or password" message are the same), Django's `login()` and `logout()`, the `user_logged_in` and `user_login_failed` signals, and all four login and sign-up rate limits. The limits read the username from a JSON body too (`posted_username()` in `config/ratelimit.py`). The login is still the **session**: after it, the browser sends the session cookie by itself, and the rest of the API knows who is asking. Every POST needs the CSRF token in the `X-CSRFToken` header, including the login: DRF only checks CSRF for a logged-in user, so the login and sign-up views check it themselves. Without that, another site could log a visitor in to an account the attacker controls (login CSRF).

@@ -30,6 +30,7 @@ from config.ratelimit import client_ip, limit_failed_logins, login_account_and_i
 
 # The permissions the frontend needs to know which buttons to show.
 SHOWN_PERMISSIONS = {
+    'add_project': 'tracker.add_project',
     'add_run': 'tracker.add_run',
     'change_run': 'tracker.change_run',
     'delete_run': 'tracker.delete_run',

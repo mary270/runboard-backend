@@ -298,7 +298,7 @@ class FrontendOriginTests(AuthTestCase):
 
 
 class TrustedOriginsSettingTests(SimpleTestCase):
-    def read_setting(self, **env):
+    def read_setting(self, script=None, **env):
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith('DJANGO_')
         }
@@ -311,7 +311,7 @@ class TrustedOriginsSettingTests(SimpleTestCase):
                 'manage.py',
                 'shell',
                 '-c',
-                'from django.conf import settings; print(settings.CSRF_TRUSTED_ORIGINS)',
+                script or 'from django.conf import settings; print(settings.CSRF_TRUSTED_ORIGINS)',
             ],
             cwd=settings.BASE_DIR,
             env=environment,
@@ -327,6 +327,15 @@ class TrustedOriginsSettingTests(SimpleTestCase):
 
     def test_it_is_empty_unless_set(self):
         self.assertEqual(self.last_line(self.read_setting()), '[]')
+
+    def test_the_database_file_can_be_moved_for_end_to_end_tests(self):
+        script = 'from django.conf import settings; print(settings.DATABASES["default"]["NAME"])'
+
+        default = self.last_line(self.read_setting(script=script))
+        moved = self.last_line(self.read_setting(script=script, DJANGO_DB_PATH='/tmp/e2e.sqlite3'))
+
+        self.assertEqual(default, str(settings.BASE_DIR / 'db.sqlite3'))
+        self.assertEqual(moved, '/tmp/e2e.sqlite3')
 
     def test_it_reads_a_comma_separated_list(self):
         result = self.read_setting(

@@ -140,7 +140,9 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        # DJANGO_DB_PATH points at another SQLite file. The frontend's end-to-end test uses
+        # it to run against a fresh database, so it never touches the one you work with.
+        'NAME': env('DJANGO_DB_PATH', str(BASE_DIR / 'db.sqlite3')),
     }
 }
 

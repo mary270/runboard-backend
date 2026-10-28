@@ -11,7 +11,7 @@ Each viewset only says which rows (get_queryset), how to turn them into JSON
 (serializer_class), and who may do what (permission_classes).
 """
 
-from rest_framework import viewsets
+from rest_framework import mixins, viewsets
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 
@@ -45,14 +45,28 @@ class RunViewSet(viewsets.ModelViewSet):
         return runs
 
 
-class ProjectViewSet(viewsets.ReadOnlyModelViewSet):
-    """Projects the user can see, for example to choose one when adding a run."""
+class ProjectViewSet(
+    mixins.CreateModelMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Projects the user can see, and new ones (POST), so a run has a project to go in.
+
+    A viewset is built from mixins, one per action. These three give list, retrieve, and
+    create; leaving out the update and destroy mixins means PUT, PATCH, and DELETE answer
+    405. Creating needs the add_project permission, which a Reviewer doesn't have.
+    """
 
     serializer_class = ProjectSerializer
     permission_classes = [RolePermissions]
 
     def get_queryset(self):
         return Project.objects.visible_to(self.request.user).select_related('dataset', 'owner')
+
+    def perform_create(self, serializer):
+        # The owner is never taken from the request: a new project is always the user's own.
+        serializer.save(owner=self.request.user)
 
 
 class MLModelViewSet(viewsets.ReadOnlyModelViewSet):

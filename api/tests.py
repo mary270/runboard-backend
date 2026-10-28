@@ -273,11 +273,59 @@ class OtherEndpointTests(ApiTestCase):
         everyone = self.client.get(reverse('api:project-list')).json()['results']
         self.assertEqual(len(everyone), 2)
 
-    def test_projects_cannot_be_written_through_this_api(self):
-        response = self.client.post(reverse('api:project-list'), {'name': 'New'}, format='json')
+    def test_a_researcher_creates_a_project_of_their_own(self):
+        response = self.client.post(
+            reverse('api:project-list'),
+            # An owner in the request is ignored: a new project is always the user's own.
+            {'name': 'Digits deeper', 'dataset': 'digits', 'owner': 'other'},
+            format='json',
+        )
 
-        self.assertEqual(response.status_code, 405)
+        self.assertEqual(response.status_code, 201, response.json())
+        project = Project.objects.get(name='Digits deeper')
+        self.assertEqual((project.owner, project.dataset), (self.maryam, self.digits))
+        self.assertEqual(response.json()['owner'], 'maryam')
+        self.assertEqual(response.json()['dataset'], 'digits')
+
+    def test_a_new_project_is_checked(self):
+        cases = {
+            'name': {'name': 'Digits baseline', 'dataset': 'digits'},  # already hers
+            'dataset': {'name': 'Fine', 'dataset': 'imagenet'},
+            'name ': {'name': '', 'dataset': 'digits'},
+        }
+        for field, data in cases.items():
+            with self.subTest(field=field):
+                response = self.client.post(reverse('api:project-list'), data, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field.strip(), response.json())
         self.assertEqual(Project.objects.count(), 2)
+
+    def test_the_same_name_is_fine_for_another_user(self):
+        response = self.client.post(
+            reverse('api:project-list'), {'name': 'Theirs', 'dataset': 'digits'}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+    def test_a_reviewer_cannot_create_a_project(self):
+        self.login_as(REVIEWER)
+
+        response = self.client.post(
+            reverse('api:project-list'), {'name': 'Review', 'dataset': 'digits'}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Project.objects.count(), 2)
+
+    def test_projects_cannot_be_changed_or_deleted_through_this_api(self):
+        url = reverse('api:project-detail', args=[self.project.pk])
+
+        self.assertEqual(
+            self.client.patch(url, {'name': 'Renamed'}, format='json').status_code, 405
+        )
+        self.assertEqual(self.client.delete(url).status_code, 405)
+        self.assertTrue(Project.objects.filter(name='Digits baseline').exists())
 
     def test_models_and_datasets_are_listed_for_everyone_logged_in(self):
         models = self.client.get(reverse('api:mlmodel-list')).json()['results']

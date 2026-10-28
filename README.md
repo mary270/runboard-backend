@@ -125,6 +125,7 @@ The defaults in `config/settings.py` are the safe ones for a server: `DEBUG` is 
 | `DJANGO_SECRET_KEY` | Secret used to sign cookies and tokens. Required when `DJANGO_DEBUG` is false: the site refuses to start without it | A development-only key, only when `DJANGO_DEBUG` is true |
 | `DJANGO_DEBUG` | `true` shows detailed error pages. Only for development | `false` (`.env.example` sets `true`) |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated host names the site can be served from | `localhost,127.0.0.1` |
+| `DJANGO_DB_PATH` | Another SQLite file to use instead of `db.sqlite3`. The frontend's end-to-end test uses it to run against a fresh database | `db.sqlite3` in the project folder |
 | `DJANGO_CSRF_TRUSTED_ORIGINS` | Comma-separated sites, with their scheme, that may send POSTs from another domain (a React app on its own site). Not needed with the Vite dev server | empty |
 | `CELERY_BROKER_URL` | Where Celery's queue is: Redis, RabbitMQ (`amqp://...`), or `filesystem://` | `redis://localhost:6379/0` |
 | `CELERY_TASK_ALWAYS_EAGER` | `true` runs background tasks inside the request, with no worker | `false` |

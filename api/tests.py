@@ -262,6 +262,93 @@ class RunWriteTests(ApiTestCase):
         self.assertEqual(self.client.delete(url).status_code, 404)
 
 
+class ImportTests(ApiTestCase):
+    url = reverse('api:run-import')
+
+    def rows(self, *changes):
+        base = run_data(self.project, self.mlp)
+        del base['project']
+        return [{**base, **change} for change in changes]
+
+    def test_valid_runs_are_added_to_the_chosen_project(self):
+        response = self.client.post(
+            self.url,
+            {'project': self.project.pk, 'runs': self.rows({'name': 'one'}, {'name': 'two'})},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201, response.json())
+        self.assertEqual([run['name'] for run in response.json()['created']], ['one', 'two'])
+        self.assertEqual(response.json()['skipped'], [])
+        self.assertEqual(
+            set(self.project.runs.values_list('name', flat=True)), {'mine', 'one', 'two'}
+        )
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.run_count, 3)
+
+    def test_bad_runs_are_skipped_with_their_reasons(self):
+        rows = self.rows(
+            {'name': 'good'},
+            {'name': 'too-big', 'batch_size': 5000},
+            {'name': 'good'},  # the same name twice in the file
+            {'name': 'mine'},  # already in the project
+        ) + ['not a run']
+
+        response = self.client.post(
+            self.url, {'project': self.project.pk, 'runs': rows}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual([run['name'] for run in response.json()['created']], ['good'])
+        skipped = response.json()['skipped']
+        self.assertEqual([row['index'] for row in skipped], [1, 2, 3, 4])
+        self.assertIn('batch_size', skipped[0]['errors'])
+        self.assertIn('already exists', str(skipped[1]['errors']))
+        self.assertIsNone(skipped[3]['name'])
+
+    def test_a_project_in_a_row_is_ignored(self):
+        rows = self.rows({'name': 'sneaky', 'project': self.others_project.pk})
+
+        self.client.post(self.url, {'project': self.project.pk, 'runs': rows}, format='json')
+
+        self.assertTrue(self.project.runs.filter(name='sneaky').exists())
+        self.assertFalse(self.others_project.runs.filter(name='sneaky').exists())
+
+    def test_nothing_valid_is_a_200_with_everything_skipped(self):
+        rows = self.rows({'accuracy': 150})
+
+        response = self.client.post(
+            self.url, {'project': self.project.pk, 'runs': rows}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()['skipped']), 1)
+
+    def test_the_request_itself_is_checked(self):
+        cases = {
+            'someone elses project': ({'project': self.others_project.pk, 'runs': []}, 'project'),
+            'no project': ({'runs': []}, 'project'),
+            'runs not a list': ({'project': self.project.pk, 'runs': 'x'}, 'runs'),
+            'too many': ({'project': self.project.pk, 'runs': [{}] * 501}, 'runs'),
+        }
+        for label, (data, field) in cases.items():
+            with self.subTest(label):
+                response = self.client.post(self.url, data, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field, response.json())
+        self.assertEqual(Run.objects.count(), 2)
+
+    def test_a_reviewer_cannot_import(self):
+        self.login_as(REVIEWER)
+
+        response = self.client.post(
+            self.url, {'project': self.project.pk, 'runs': self.rows({})}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+
 class OtherEndpointTests(ApiTestCase):
     def test_projects_are_the_users_own_or_everyones_for_a_reviewer(self):
         mine = self.client.get(reverse('api:project-list')).json()['results']

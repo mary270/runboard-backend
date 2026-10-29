@@ -140,7 +140,8 @@ def finish(job, status, error='', run=None):
 def refresh_all_summaries():
     """Repair every project's summary. Celery beat runs this every night (see settings)."""
     out = StringIO()
-    call_command('refresh_summaries', stdout=out)
+    # no_color: plain text, even when the worker runs in a colour terminal.
+    call_command('refresh_summaries', stdout=out, no_color=True)
     return out.getvalue().strip()
 
 
